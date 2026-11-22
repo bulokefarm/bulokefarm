@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict qfeZ1ucUTo6n0maJg0Cpi1xT6AOzxEFSqvtjl24hV3ReLzKRHpi8v351oGKSfHA
+\restrict 2rLtf0WTyxwZWDEYccvogN5Tuvi8xhQGLC40aopK84EVNLDXwFtdxmTVFmJPbTl
 
 -- Dumped from database version 17.6
 -- Dumped by pg_dump version 17.12 (Ubuntu 17.12-1.pgdg26.04+1)
@@ -530,7 +530,13 @@ begin
                  l.actual_kg,
                  l.butcher_note,
                  l.answers,
-                 coalesce(l.cut_sheet, po.cut_sheet, pr.cut_sheet) as cut_sheet,
+                 x.sheet                                 as cut_sheet,
+                 sheet_marks_on(x.sheet, l.sheet_marks)  as marks,       -- what is changed on it for this order (82)
+                 l.butcher_comment,
+                 l.butcher_comment_at                    as comment_at,
+                 (select case when fm.role::text = 'butcher' then 'butcher' else 'farm' end
+                    from farm_member fm
+                   where fm.user_id = l.butcher_comment_by and fm.farm_id = l.farm_id) as comment_by,
                  case when x.own_sheet then 1
                       else round(coalesce(po.sheet_multiple, 1) / x.cartons, 2) end as sheet_multiple,
                  (x.own_sheet and x.cartons > 1)         as split_boxes,
@@ -553,7 +559,8 @@ begin
             left join product pr        on pr.id = po.product_id
             left join farm_business fb  on fb.farm_id = o.farm_id
             cross join lateral (select greatest(l.cartons, 1) as cartons,
-                                       (l.cut_sheet is not null or po.cut_sheet is not null) as own_sheet) x
+                                       (l.cut_sheet is not null or po.cut_sheet is not null) as own_sheet,
+                                       coalesce(l.cut_sheet, po.cut_sheet, pr.cut_sheet) as sheet) x
             cross join lateral generate_series(1, l.qty)     as g(n)
             cross join lateral generate_series(1, x.cartons) as k(c)
            where o.harvest_id = h.id and o.status <> 'cancelled') b), '[]'::jsonb),
@@ -563,6 +570,178 @@ begin
                   from v_harvest_balance b where b.id = h.id),
     'remaining_sheet', h.remaining_sheet);
 end $$;
+
+
+--
+-- Name: butcher_sheet_change(uuid, jsonb); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.butcher_sheet_change(p_line uuid, p_change jsonb) RETURNS jsonb
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public'
+    AS $_$
+declare
+  fid       uuid := current_farm();
+  role      text := my_role()::text;
+  farm_side boolean;
+  l         order_line;
+  sheet     jsonb;
+  cols      text[];
+  marks     jsonb;
+  stamp     jsonb;
+  part      text;
+  c         jsonb;
+  ri        int;
+  k         text;      -- the key the line's changes are filed under
+  nm        text;      -- the line's name, as the sheet has it
+  m         jsonb;
+  col       text;
+  ci        int;
+  txt       text;
+  was       text;
+begin
+  if fid is null or role is null or role not in ('butcher', 'owner', 'manager') then
+    raise exception 'Not allowed';
+  end if;
+  farm_side := role <> 'butcher';
+  if jsonb_typeof(p_change) is distinct from 'object' then
+    raise exception 'Nothing to change';
+  end if;
+
+  -- The pack: on this farm, on a harvest, on an order that still stands;
+  -- and for a butcher, on a harvest released to them.
+  select ol.* into l
+    from order_line ol
+    join customer_order o on o.id = ol.order_id
+    join harvest h        on h.id = o.harvest_id
+   where ol.id = p_line and ol.farm_id = fid and ol.for_butcher and o.status <> 'cancelled'
+     and (farm_side or h.butcher_released_at is not null)
+     for update of ol;
+  if not found then
+    raise exception 'No such pack';
+  end if;
+
+  select coalesce(l.cut_sheet, po.cut_sheet, pr.cut_sheet) into sheet
+    from (select 1) one
+    left join product_option po on po.id = l.product_option_id
+    left join product pr        on pr.id = po.product_id;
+  cols  := array(select jsonb_array_elements_text(
+             case when jsonb_typeof(sheet -> 'columns') = 'array' then sheet -> 'columns' else '[]'::jsonb end));
+  marks := case when jsonb_typeof(l.sheet_marks) = 'object' then l.sheet_marks else '{}'::jsonb end;
+  stamp := jsonb_build_object('by', case when farm_side then 'farm' else 'butcher' end, 'at', now());
+
+  if (p_change ? 'strikes' or p_change ? 'note' or coalesce(p_change -> 'drop_lost', 'false'::jsonb) = 'true'::jsonb)
+     and not farm_side then
+    raise exception 'Only the farm can mark a line as not required or change its note';
+  end if;
+
+  -- Clearing what the sheet no longer has comes first, so that a change
+  -- made in the same save is not mistaken for one of them.
+  if coalesce(p_change -> 'drop_lost', 'false'::jsonb) = 'true'::jsonb then
+    select coalesce(jsonb_object_agg(e.key, x.v) filter (where x.v ? 'off' or x.v -> 'set' <> '{}'::jsonb), '{}'::jsonb)
+      into marks
+      from jsonb_each(marks) e
+      join sheet_row_keys(sheet) rk on rk.key = e.key
+     cross join lateral (
+       select e.value || jsonb_build_object('set', coalesce((
+                select jsonb_object_agg(s.key, s.value)
+                  from jsonb_each(case when jsonb_typeof(e.value -> 'set') = 'object'
+                                       then e.value -> 'set' else '{}'::jsonb end) s
+                 where s.key = any (cols)), '{}'::jsonb)) as v) x;
+  end if;
+
+  foreach part in array array['strikes', 'cells'] loop
+    continue when not p_change ? part;
+    if jsonb_typeof(p_change -> part) <> 'array' or jsonb_array_length(p_change -> part) > 200 then
+      raise exception 'Nothing to change';
+    end if;
+    for c in select * from jsonb_array_elements(p_change -> part) loop
+      if jsonb_typeof(c -> 'i') is distinct from 'number' or (c ->> 'i') !~ '^[0-9]{1,4}$' then
+        raise exception 'Nothing to change';
+      end if;
+      ri := (c ->> 'i')::int;
+      k := null;
+      select rk.key, rk.name into k, nm from sheet_row_keys(sheet) rk where rk.i = ri;
+      if k is null or coalesce(nm, '') <> coalesce(c ->> 'row', '') then
+        raise exception 'This sheet has been changed since the page was opened. Reload the page and make the change again.';
+      end if;
+      m := coalesce(marks -> k, '{}'::jsonb);
+
+      if part = 'strikes' then
+        if coalesce(c -> 'off', 'false'::jsonb) = 'true'::jsonb then
+          txt := nullif(btrim(regexp_replace(coalesce(c ->> 'why', ''), '\s+', ' ', 'g')), '');
+          if length(txt) > 200 then
+            raise exception 'That reason is too long: 200 characters at most';
+          end if;
+          m := (m - 'why') || jsonb_build_object('row', nm, 'off', true)
+               || case when txt is null then '{}'::jsonb else jsonb_build_object('why', txt) end || stamp;
+        else
+          m := (m - 'off' - 'why') || stamp;
+        end if;
+      else
+        col := c ->> 'column';
+        ci  := array_position(cols, col);
+        if ci is null or ci = 1 then
+          raise exception 'That part of the sheet cannot be changed here';
+        end if;
+        txt := btrim(regexp_replace(coalesce(c ->> 'text', ''), '\s+', ' ', 'g'));
+        if length(txt) > 300 then
+          raise exception 'That instruction is too long: 300 characters at most';
+        end if;
+        was := btrim(regexp_replace(coalesce(sheet -> 'rows' -> ri ->> (ci - 1), ''), '\s+', ' ', 'g'));
+        if txt = was then
+          m := m #- array['set', col];                    -- back to standard
+        else
+          m := m || jsonb_build_object('row', nm,
+                      'set', coalesce(m -> 'set', '{}'::jsonb) || jsonb_build_object(col, txt)) || stamp;
+        end if;
+      end if;
+
+      -- Nothing left that differs from the sheet: the line is forgotten.
+      if m ? 'off' or coalesce(m -> 'set', '{}'::jsonb) <> '{}'::jsonb then
+        marks := marks || jsonb_build_object(k, m);
+      else
+        marks := marks - k;
+      end if;
+    end loop;
+  end loop;
+
+  if p_change ? 'comment' then
+    txt := nullif(btrim(coalesce(p_change ->> 'comment', '')), '');
+    if length(txt) > 2000 then
+      raise exception 'That comment is too long: 2,000 characters at most';
+    end if;
+    if txt is distinct from l.butcher_comment then
+      l.butcher_comment    := txt;
+      l.butcher_comment_at := case when txt is not null then now() end;
+      l.butcher_comment_by := case when txt is not null then auth.uid() end;
+    end if;
+  end if;
+
+  if p_change ? 'note' then
+    txt := nullif(btrim(coalesce(p_change ->> 'note', '')), '');
+    if length(txt) > 2000 then
+      raise exception 'That note is too long: 2,000 characters at most';
+    end if;
+    l.butcher_note := txt;
+  end if;
+
+  update order_line
+     set sheet_marks        = nullif(marks, '{}'::jsonb),
+         butcher_comment    = l.butcher_comment,
+         butcher_comment_at = l.butcher_comment_at,
+         butcher_comment_by = l.butcher_comment_by,
+         butcher_note       = l.butcher_note
+   where id = l.id;
+
+  return jsonb_build_object(
+    'marks', sheet_marks_on(sheet, marks),
+    'butcher_comment', l.butcher_comment,
+    'comment_at', l.butcher_comment_at,
+    'comment_by', (select case when fm.role::text = 'butcher' then 'butcher' else 'farm' end
+                     from farm_member fm where fm.user_id = l.butcher_comment_by and fm.farm_id = fid),
+    'butcher_note', l.butcher_note);
+end $_$;
 
 
 --
@@ -3174,6 +3353,60 @@ end $$;
 
 
 --
+-- Name: sheet_marks_on(jsonb, jsonb); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.sheet_marks_on(p_sheet jsonb, p_marks jsonb) RETURNS jsonb
+    LANGUAGE sql IMMUTABLE
+    SET search_path TO 'public'
+    AS $$
+  with cols as (
+         select array(select jsonb_array_elements_text(
+                  case when jsonb_typeof(p_sheet -> 'columns') = 'array'
+                       then p_sheet -> 'columns' else '[]'::jsonb end)) as c),
+       j as (
+         select e.value as v, rk.i,
+                (select coalesce(jsonb_object_agg(s.key, s.value) filter (where s.key = any (cols.c)), '{}'::jsonb)
+                   from jsonb_each(case when jsonb_typeof(e.value -> 'set') = 'object'
+                                        then e.value -> 'set' else '{}'::jsonb end) s) as kept,
+                (select coalesce(jsonb_object_agg(s.key, s.value) filter (where s.key <> all (cols.c)), '{}'::jsonb)
+                   from jsonb_each(case when jsonb_typeof(e.value -> 'set') = 'object'
+                                        then e.value -> 'set' else '{}'::jsonb end) s) as gone
+           from jsonb_each(case when jsonb_typeof(p_marks) = 'object' then p_marks else '{}'::jsonb end) e
+           left join sheet_row_keys(p_sheet) rk on rk.key = e.key
+          cross join cols)
+  select jsonb_build_object(
+    'rows', coalesce((select jsonb_object_agg(j.i::text, (j.v - 'set' - 'row') || jsonb_build_object('set', j.kept))
+                        from j
+                       where j.i is not null and (j.v ? 'off' or j.kept <> '{}'::jsonb)), '{}'::jsonb),
+    'lost', coalesce((select jsonb_agg(x.v)
+                        from (select j.v - 'by' - 'at' as v from j where j.i is null
+                              union all
+                              select jsonb_build_object('row', j.v ->> 'row', 'set', j.gone)
+                                from j where j.i is not null and j.gone <> '{}'::jsonb) x), '[]'::jsonb));
+$$;
+
+
+--
+-- Name: sheet_row_keys(jsonb); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.sheet_row_keys(p_sheet jsonb) RETURNS TABLE(i integer, name text, key text)
+    LANGUAGE sql IMMUTABLE
+    SET search_path TO 'public'
+    AS $$
+  select (r.ord - 1)::int,
+         r.v ->> 0,
+         row_number() over (partition by k.t order by r.ord) || '|' || k.t
+    from jsonb_array_elements(case when jsonb_typeof(p_sheet -> 'rows') = 'array'
+                                   then p_sheet -> 'rows' else '[]'::jsonb end) with ordinality as r(v, ord)
+   cross join lateral (
+     select lower(regexp_replace(btrim(coalesce(case when jsonb_typeof(r.v) = 'array' then r.v ->> 0 end, '')),
+                                 '\s+', ' ', 'g')) as t) k
+$$;
+
+
+--
 -- Name: shop_front(text); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -4381,10 +4614,15 @@ CREATE TABLE public.order_line (
     sort integer DEFAULT 0 NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     answers jsonb,
+    sheet_marks jsonb,
+    butcher_comment text,
+    butcher_comment_at timestamp with time zone,
+    butcher_comment_by uuid,
     CONSTRAINT order_line_cartons_check CHECK ((cartons >= 0)),
     CONSTRAINT order_line_discount_cents_check CHECK ((discount_cents >= 0)),
     CONSTRAINT order_line_gst_rate_check CHECK ((gst_rate = ANY (ARRAY[(0)::numeric, (10)::numeric]))),
-    CONSTRAINT order_line_qty_check CHECK ((qty > 0))
+    CONSTRAINT order_line_qty_check CHECK ((qty > 0)),
+    CONSTRAINT order_line_sheet_marks_ck CHECK (((sheet_marks IS NULL) OR (jsonb_typeof(sheet_marks) = 'object'::text)))
 );
 
 
@@ -4393,6 +4631,20 @@ CREATE TABLE public.order_line (
 --
 
 COMMENT ON COLUMN public.order_line.answers IS '{"label": "choice"} for the questions the product asked when this was ordered.';
+
+
+--
+-- Name: COLUMN order_line.sheet_marks; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.order_line.sheet_marks IS 'What is different about the cut sheet for this order: {"<which>|<line name>": {"row": name as it read, "off": true, "why": text, "set": {column heading: text}, "by": farm|butcher, "at": when}}. Read it through sheet_marks_on().';
+
+
+--
+-- Name: COLUMN order_line.butcher_comment; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.order_line.butcher_comment IS 'What the butcher has to say about this pack. Not the farm''s note to the butcher: that is butcher_note.';
 
 
 --
@@ -9182,6 +9434,14 @@ ALTER TABLE ONLY public.mail
 
 
 --
+-- Name: order_line order_line_butcher_comment_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.order_line
+    ADD CONSTRAINT order_line_butcher_comment_by_fkey FOREIGN KEY (butcher_comment_by) REFERENCES public.farm_user(id) ON DELETE SET NULL;
+
+
+--
 -- Name: order_line order_line_farm_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -11283,5 +11543,5 @@ CREATE POLICY weight_event_update ON public.weight_event FOR UPDATE TO authentic
 -- PostgreSQL database dump complete
 --
 
-\unrestrict qfeZ1ucUTo6n0maJg0Cpi1xT6AOzxEFSqvtjl24hV3ReLzKRHpi8v351oGKSfHA
+\unrestrict 2rLtf0WTyxwZWDEYccvogN5Tuvi8xhQGLC40aopK84EVNLDXwFtdxmTVFmJPbTl
 
