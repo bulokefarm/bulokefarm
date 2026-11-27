@@ -266,9 +266,12 @@
 
     const rows = [];
     if (h.pickup_on) rows.push(["Local pick-up", fmtDate(h.pickup_on), ""]);
-    if (h.delivery_on) rows.push(["Delivery", fmtDate(h.delivery_on), ""]);
+    // Deliveries go out with the carrier from that day on, by its run for
+    // each area, so these two are "from" dates and pick-up is a day.
+    if (h.delivery_on) rows.push(["Delivery", "from " + fmtDate(h.delivery_on), "the day depends on your area"]);
     if (h.interstate_on || h.interstate_note) {
-      rows.push(["Interstate deliveries", fmtDate(h.interstate_on), h.interstate_note || ""]);
+      rows.push(["Interstate deliveries", h.interstate_on ? "from " + fmtDate(h.interstate_on) : "",
+                 h.interstate_note || ""]);
     }
     let html = '<li class="harvest"><span class="tag tag-open">Taking orders now</span>';
     const left = leftOf(h);
@@ -946,8 +949,8 @@
       if (p.fulfilment === "delivery") {
         const fee = " The delivery fee depends on where you are and is confirmed on your invoice.";
         if (h && (h.delivery_on || h.interstate_on)) {
-          return (h.delivery_on ? "Delivery: " + fmtDate(h.delivery_on) + "." : "") +
-            (h.interstate_on ? " Interstate deliveries: " + fmtDate(h.interstate_on) + "." : "") + fee;
+          return (h.delivery_on ? "Delivery: from " + fmtDate(h.delivery_on) + " (the day depends on your area)." : "") +
+            (h.interstate_on ? " Interstate deliveries: from " + fmtDate(h.interstate_on) + "." : "") + fee;
         }
         return "We’ll be in touch to confirm your delivery date." + fee;
       }
