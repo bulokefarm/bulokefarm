@@ -480,6 +480,39 @@ became what they are, and it settles every disagreement:
 moment the one that is not *subscribed*. Only *subscribed* addresses
 can be copied or downloaded from **Sales → Mailing list**.
 
+**The farm writes to its own list.** An email to the list (migration
+83) is a `campaign`: a subject and a few plain parts — a heading, a
+line under it, a photograph, the message, a button — typed under
+**Sales → Mailing list → Write to the list…**, with the email shown
+beside them as it will arrive. Nobody pastes HTML: `campaign_write()`
+turns the parts into the email, as `queue_order_mail()` does for an
+order, so every one looks like the last. The message is paragraphs with
+four conveniences — `**bold**`, `## a heading`, `[words](https://…)`,
+and `[button]` on a line of its own to place the button — and
+everything typed is escaped before any of that is read. Sending is the
+queue that already exists: `campaign_send()` writes one row in `mail`
+for each address subscribed at that moment, each with its own
+unsubscribe link, and marks the campaign sent. A campaign is sent once
+(the row is locked; a second press finds it sent), and once sent
+nobody can change its words. `send-mail` takes ten at a time and takes
+anything else first, so an order confirmation never waits behind three
+hundred of these; Sales keeps waking it until the queue is empty, stops
+if a whole batch is refused (Gmail's daily limit, a changed password)
+and can carry on later. **Send me a test** goes to one address and its
+unsubscribe link unsubscribes nobody.
+
+**Leaving the list is one link and one button.** Each subscriber has a
+random key (`subscriber.token`, nothing of theirs in it). The link at
+the foot of every campaign email carries it to `/unsubscribe` on the
+website, which asks once and calls `unsubscribe()` — the only thing in
+this part a stranger may call, and it says nothing about who the key
+belongs to. The page asks first because mail scanners open every link:
+one that unsubscribed on arrival would empty the list. The same link is
+given to the mail program (`List-Unsubscribe`), which is what puts
+"Unsubscribe" beside the sender's name. Someone who has left is marked
+*unsubscribed* with the email they left from, and `campaign_send()`
+reads the list afresh each time, so they are never written to again.
+
 **People's details are not in the repo either.** Customers and
 subscribers are loaded from the page (**Import…**) or by a converter
 whose output is run and thrown away — `import_mailchimp_audience.py`
@@ -535,6 +568,7 @@ customer ── customer_order ─┬─ order_line      what they ordered; actu
 delivery_zone                                  postcode -> carrier zone and days
 subscriber                                     the mailing list, with everyone who has left it
 mail                                           every email asked for: the words, and whether it went
+campaign                                       an email to the mailing list: its parts as typed, and when it was sent
 past_order                                     orders an earlier shop took, kept to look back on; never summed
 farm_business                                  ABN, bank details: the invoice letterhead; where the carrier collects from
 
@@ -587,7 +621,8 @@ Every table but `heartbeat`, `user_pref` and `farm_user` carries
 | `v_delivery_postcode` | One row per postcode: the carrier's zone and the days they run |
 | `v_harvest_balance` | What each harvest has to sell, what is sold and what is left, in boxes. Not on `v_harvest`: a later migration cannot add a column to a view an earlier one builds |
 | `v_subscriber` | The mailing list, with whether each address has ever ordered |
-| `v_mail` | The email log: what went to whom, about which order or invoice, and what did not go and why |
+| `v_mail` | The email log: what went to whom, about which order, invoice or campaign, and what did not go and why |
+| `v_campaign` | An email to the list, with how many copies are queued, sent and not sent |
 | `butcher_delivery()` | Not a view but read like one: a harvest's deliveries, where and when the carrier collects, and its label files. What the manifest is made from, on both pages |
 
 ### Deliberately not used
@@ -711,6 +746,7 @@ rebuild, so anything depending on imported records has to be a seed.
 | 80 | Every row rule asks `can_read()`, `can_write()` or `my_role()` once a statement instead of once a row. No change to who may do what; the mailing list opens again. Brings a rebuild into line with production, where the herd tables' rules were already in this form |
 | 81 | Orders from before: `past_order` and `import_past_orders()`. What the old shop recorded, tied to customers by email, kept apart from `customer_order` |
 | 82 | A cut sheet as changed for one order: `order_line.sheet_marks` (a line not required, an instruction reworded) and `butcher_comment`; `butcher_sheet_change()` for the farm and the butcher, `sheet_marks_on()` to lay the changes over the product's sheet. `butcher_sheet()` replaced whole to carry them |
+| 83 | Writing to the mailing list: `campaign` and `v_campaign`; `campaign_write()` turns its parts into the email, `campaign_preview()`, `campaign_test()`, `campaign_send()` (one row in `mail` per subscriber, once) and `campaign_retry()`; `subscriber.token` and `unsubscribe()`, the one function here a stranger may call; `mail.campaign_id`, `subscriber_id` and `unsubscribe_url`; `farm_business.mail_logo_url`. `mail_claim()` replaced whole so the list goes last |
 
 ### Seeds
 
@@ -1087,11 +1123,17 @@ pasted back. That wants a second function, holding a Detrack API key,
 and has none yet. There is no card payment. A harvest is
 not yet linked to the animals that went on it (`consignment`), and
 whether pies carry GST is the accountant's call: they are set GST-free.
-Campaigns are still written and sent in Mailchimp. The mailing list
-here is a copy taken on 15 November 2026: export the audience again and
-import it under **Sales → Mailing list** before relying on it, and add
-anyone who unsubscribes by replying. The new website has no sign-up
-form yet.
+An email to the list goes from the farm's own Gmail mailbox, which
+sends about 500 emails a day and keeps a copy of every one in its Sent
+folder. Nothing counts opens or clicks. Nothing notices a bounce: it
+comes back to the mailbox as a message, and that address is marked
+bounced in the list by hand, as is anyone who unsubscribes by replying.
+Sending needs a page left open until it finishes; there is no timer
+behind it. The mail program is given a link, not the one-press form of
+unsubscribe (RFC 8058), which would need a second function. The list
+began as a copy of the Mailchimp audience taken on 15 November 2026;
+anyone who has joined or left there since is not here unless that
+export is imported again. The new website has no sign-up form yet.
 
 **Smaller things.** The masthead head count ignores the species scope.
 `n/B/R` (`marking_code`) meaning still unknown. `TOL 20-P1065`'s EID is

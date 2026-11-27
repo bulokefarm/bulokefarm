@@ -237,7 +237,7 @@ const BEEF_REMAINING = { columns: ["Cut", "Choices", "Butchering selection", "Si
 let ME = null, CAN_WRITE = false, OWNER = false;
 const S = { tab: "orders", harvest: null, status: "all", q: "", cq: "", invoiceId: null,
             harvests: [], products: [], options: [], orders: [], customers: [], invoices: [], biz: null,
-            subs: null, mstatus: "subscribed", mq: "", mail: [], balance: [], collect: [], past: [] };
+            subs: null, camps: null, mstatus: "subscribed", mq: "", mail: [], balance: [], collect: [], past: [] };
 const LOADERS = {
   harvests:  () => q(db.from("v_harvest").select("*").order("harvest_on", { ascending: false })),
   products:  () => q(db.from("product").select("*").order("sort").order("name")),
@@ -255,8 +255,11 @@ const LOADERS = {
   collect:   () => q(db.from("harvest").select("id,collect_on,collect_row")).catch(e => { console.warn("collect", e); return []; }),
   // Orders from before: what the old shop recorded (81). Looked back on, never added up.
   past:      () => q(db.from("past_order").select("*").order("placed_at", { ascending: false }).limit(5000)).catch(e => { console.warn("past", e); return []; }),
+  // Emails to the list (83), with how the sending of each went.
+  camps:     () => q(db.from("v_campaign").select("*").order("created_at", { ascending: false }).limit(500)),
+  // One at a time. An email to the list is hundreds of rows and is counted under Mailing list instead.
   mail:      () => q(db.from("v_mail").select("id,kind,order_id,invoice_id,to_email,to_name,subject,status,error,created_at,sent_at,order_ref,invoice_no")
-                       .order("created_at", { ascending: false }).limit(300))
+                       .neq("kind", "campaign").order("created_at", { ascending: false }).limit(300))
 };
 async function reload(...keys){
   // The balance moves whenever an order or a harvest does.
@@ -291,7 +294,7 @@ const runsOn = (z, iso) => !z || !iso || !!z[DAYK[new Date(iso + "T00:00:00").ge
 // no page ever does. So sending from here is three steps: ask for the
 // email (an RPC, which answers with its id), wake the sender, and read
 // what became of it.
-const MAILKIND = { order: "Order confirmation", order_notice: "Notice to us", invoice: "Invoice", test: "Test" };
+const MAILKIND = { order: "Order confirmation", order_notice: "Notice to us", invoice: "Invoice", test: "Test", campaign: "To the list" };
 const fmtWhen = t => t ? new Date(t).toLocaleString("en-AU", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" }) : "";
 async function wakeSender(){
   try { await db.functions.invoke("send-mail", { body: {} }); } catch(e){ console.warn("send-mail", e); }
@@ -1035,8 +1038,10 @@ async function viewMailing(){
       return;
     }
   }
+  // Newer than the list (83): a page ahead of its database shows the list without it.
+  if(!S.camps){ try { await reload("camps"); } catch(e){ console.warn("campaigns", e); S.camps = null; } }
   const n = k => S.subs.filter(r => r.status === k).length, rows = mailingShown(), yes = rows.filter(r => r.status === "subscribed");
-  $("#out").innerHTML = `<div class="controls noprint">
+  $("#out").innerHTML = campaignsHtml() + `<div class="controls noprint">
       <label>Show<div class="chips">${[...Object.entries(MSTATUS), ["all", "All"]].map(([k, l]) =>
         `<button class="chip" data-m="${k}" aria-pressed="${S.mstatus === k}">${l} <small>${k === "all" ? S.subs.length : n(k)}</small></button>`).join("")}</div></label>
       <label class="grow">Find<input id="mq" type="search" value="${esc(S.mq)}" placeholder="Email, name, state"></label>
@@ -1139,8 +1144,203 @@ function importSubscribers(){
   }));
 }
 
+// ── writing to the list ─────────────────────────────────────────
+// An email to everyone subscribed (migration 83). Its parts are typed
+// here; the database turns them into the email (campaign_preview shows
+// it as it will arrive) and, on Send, into one row in the queue for each
+// subscriber, each with their own unsubscribe link. The sender takes ten
+// at a time, so this page keeps waking it until the queue is empty —
+// closed part-way, the rest waits for "Carry on sending".
+const CAMP_FIELDS = ["subject", "preview", "heading", "lead", "photo_url", "body", "button_label", "button_url"];
+const campLeft = c => (c.queued || 0) + (c.sending || 0);
+const campState = c => c.status === "draft" ? `<span class="tag">Draft</span>`
+  : campLeft(c) ? `<span class="tag warn">Part sent</span> ${c.sent} of ${c.recipients}`
+  : `<span class="tag confirmed">Sent</span> ${fmtWhen(c.sent_at)}`;
+const campaignsHtml = () => !S.camps ? "" : `<h2 style="margin-top:6px">Emails to the list</h2>
+  <div class="controls noprint" style="padding-top:4px"><p class="lede grow" style="margin:0">Written here and sent from ${esc(S.biz?.email || "the farm's email address")}
+      to everyone marked <b>subscribed</b>, each with their own unsubscribe link.</p>
+    ${CAN_WRITE ? `<button data-act="newcamp">Write to the list…</button>` : ""}</div>` +
+  (S.camps.length ? `<table><thead><tr><th>Subject</th><th>Status</th><th class="num">Sent to</th><th class="num">Not sent</th></tr></thead><tbody>` +
+    S.camps.map(c => `<tr class="open-row" data-act="camp" data-id="${c.id}"><td>${esc(c.subject)}</td><td>${campState(c)}</td>
+      <td class="num">${c.status === "sent" ? c.sent : ""}</td><td class="num">${c.failed ? `<span class="flag">${c.failed}</span>` : ""}</td></tr>`).join("") + `</tbody></table>`
+   : `<p class="none">Nothing has been written to the list from here yet.</p>`) + `<h2>The list</h2>`;
+// The email as it will arrive, drawn by the database from what is typed. No scripts run in it.
+const campFrame = `<iframe title="The email as it will arrive" sandbox="allow-popups allow-popups-to-escape-sandbox"
+  style="display:block;width:100%;height:min(70vh,760px);border:1px solid var(--rule);border-radius:8px;background:#fff"></iframe>`;
+const campInbox = c => `<p style="margin:10px 0 6px;font-size:13px"><b>${esc(c.subject || "No subject yet")}</b>${c.preview ? ` <span style="color:var(--ink2)">— ${esc(c.preview)}</span>` : ""}</p>`;
+
+function editCampaign(id, from){
+  const c = id ? S.camps.find(x => x.id === id) : { body: "Hi there,\n\n", ...(from || {}) };
+  if(c.status === "sent"){ openCampaign(id); return; }
+  let tested = false, timer = 0, seq = 0;
+  const site = (S.biz?.website || "").replace(/^https?:\/\//, "").replace(/\/+$/, "");
+  const yes = (S.subs || []).filter(r => r.status === "subscribed").length;
+  const d = dialog(`<form method="dialog"><div class="dhead"><h2>${id ? "Draft: " + esc(c.subject) : "Write to the list"}</h2></div>
+    <div class="dbody"><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:4px 20px">
+      <div><div class="grid">
+        <label class="wide">Subject<input name="subject" required maxlength="200" value="${esc(c.subject || "")}"></label>
+        <label class="wide">Preview — the line an inbox shows beside the subject<input name="preview" maxlength="200" value="${esc(c.preview || "")}"></label>
+        <label class="wide">Heading<input name="heading" maxlength="120" value="${esc(c.heading || "")}"></label>
+        <label class="wide">Line under the heading<input name="lead" maxlength="200" value="${esc(c.lead || "")}"></label>
+        <label class="wide">Photograph — its web address<input name="photo_url" type="url" value="${esc(c.photo_url || "")}" placeholder="https://${esc(site || "www.example.com")}/img/lamb-pack-wide.jpg"></label>
+        <label class="wide">Message<textarea name="body" rows="16">${esc(c.body || "")}</textarea></label>
+        <p class="lede wide" style="margin:0">A blank line starts a paragraph. <b>**bold**</b> &nbsp;·&nbsp; <b>## A heading</b> &nbsp;·&nbsp; <b>[words](https://link)</b> &nbsp;·&nbsp; <b>[button]</b> on a line of its own puts the button there.</p>
+        <label>Button says<input name="button_label" maxlength="60" value="${esc(c.button_label || "")}" placeholder="Order your lamb"></label>
+        <label>Button goes to<input name="button_url" type="url" value="${esc(c.button_url || "")}" placeholder="https://${esc(site || "www.example.com")}/order"></label>
+      </div></div>
+      <div><div id="campinbox">${campInbox(c)}</div>${campFrame}
+        <p class="lede" style="margin:8px 0 0">As it will arrive. Each person's Unsubscribe link is their own; here it goes nowhere.</p></div>
+    </div><p class="err" id="campmsg" style="margin:10px 0 0"></p></div>
+    <div class="dfoot"><div class="left">${id ? `<button type="button" class="danger" data-act="del">Delete draft</button>` : ""}</div>
+      <button type="button" class="ghost" data-act="close">Close</button><button type="button" class="ghost" data-act="save">Save draft</button>
+      <button type="button" class="ghost" data-act="test">Send me a test</button>
+      <button type="button" data-act="send">Send to ${yes} subscribed…</button></div></form>`, true);
+  const f = d.querySelector("form"), out = d.querySelector("#campmsg");
+  const read = () => Object.fromEntries(CAMP_FIELDS.map(k => { const v = f.elements[k].value.trim(); return [k, k === "body" ? f.elements[k].value : (v || null)]; }));
+  const paint = async () => {
+    const v = read(), mine = ++seq;
+    d.querySelector("#campinbox").innerHTML = campInbox(v);
+    try { const html = await q(db.rpc("campaign_preview", { p: v })); if(mine === seq) d.querySelector("iframe").srcdoc = html; }
+    catch(e){ console.warn("preview", e); }
+  };
+  d.addEventListener("input", () => { tested = false; clearTimeout(timer); timer = setTimeout(paint, 500); });
+  paint();
+  const save = async () => {
+    if(!f.reportValidity()) return null;
+    const v = read();
+    for(const [k, what] of [["photo_url", "The photograph"], ["button_url", "The button's link"]])
+      if(v[k] && !/^https:\/\/[^\s<>"]+$/.test(v[k]) && !(k === "button_url" && /^mailto:[^\s<>"]+$/.test(v[k]))){ out.textContent = `${what} needs a web address that starts with https://`; return null; }
+    if(v.button_label && !v.button_url || !v.button_label && v.button_url){ out.textContent = "A button needs both what it says and where it goes."; return null; }
+    out.textContent = "";
+    if(id) await q(db.from("campaign").update(v).eq("id", id));
+    else id = (await q(db.from("campaign").insert(v).select("id").single())).id;
+    await reload("camps");
+    return id;
+  };
+  d.addEventListener("click", async e => {
+    const btn = e.target.closest("[data-act]"); if(!btn) return;
+    const act = btn.dataset.act, label = btn.textContent;
+    if(act === "close"){ clearTimeout(timer); d.close(); render(); return; }
+    try {
+      if(act === "del"){
+        if(!confirm("Delete this draft?")) return;
+        await q(db.from("campaign").delete().eq("id", id)); await reload("camps"); d.close(); render(); return;
+      }
+      if(act === "save"){ if(await save()) out.textContent = "Saved."; return; }
+      if(act === "test"){
+        const to = prompt("Send a test to:", S.biz?.email || ""); if(!to) return;
+        btn.disabled = true; btn.textContent = "Sending…";
+        if(await save()){
+          const m = await sendQueued(await q(db.rpc("campaign_test", { p_campaign: id, p_to: to.trim() })));
+          tested = m.status === "sent";
+          out.textContent = m.status === "sent" ? `Test sent to ${m.to_email}. Read it on a phone as well before sending to the list.` : mailResult(m);
+        }
+      }
+      if(act === "send"){
+        if(!await save()) return;
+        await reload("subs");                       // counted now, not when the page was opened
+        const now = S.subs.filter(r => r.status === "subscribed").length;
+        if(!confirm(`Send “${read().subject}” to ${now} subscribed address${now === 1 ? "" : "es"} now?\n\nIt goes from ${S.biz?.email || "the farm's email address"} and cannot be called back.` +
+          (tested ? "" : "\n\nYou have not sent yourself a test of this version."))) return;
+        btn.disabled = true; btn.textContent = "Queueing…";
+        const res = await q(db.rpc("campaign_send", { p_campaign: id }));
+        await reload("camps"); clearTimeout(timer); d.close(); render();
+        openCampaign(id, true, res.skipped);
+        return;
+      }
+    } catch(err){ console.error(err); out.textContent = err?.message || String(err); }
+    btn.disabled = false; btn.textContent = label;
+  });
+}
+
+// Wake the sender until this campaign has nothing left to go. One at a
+// time per campaign; a second page doing the same sends nothing twice
+// (the claim is a lock). tick(c, why) is told after every look: why is
+// "refused" when a whole batch failed and none went — the mailbox is
+// saying no, and carrying on would only fail the rest — or "stuck".
+const PUMPS = new Map();          // campaign id -> { ticks: who is watching it go, done }
+function pumpCampaign(id, tick){
+  const on = PUMPS.get(id);
+  if(on){ on.ticks.add(tick); return on.done; }       // already going: watch it, don't start a second
+  const me = { ticks: new Set([tick]) };
+  const tell = (c, why) => me.ticks.forEach(t => { try { t(c, why); } catch(e){ console.warn(e); } });
+  me.done = (async () => {
+    try {
+      let waking = null, atWake = null, last = null, idle = 0, blips = 0;
+      for(;;){
+        let c;
+        // A look that fails is farm internet, not the end of the send: try again, a few times.
+        try { c = await q(db.from("v_campaign").select("*").eq("id", id).single()); blips = 0; }
+        catch(e){ if(++blips > 8) throw e; await new Promise(r => setTimeout(r, 3000)); continue; }
+        if(!campLeft(c)){ tell(c, null); return; }
+        const moved = !last || ["queued", "sending", "sent", "failed"].some(k => c[k] !== last[k]);
+        idle = moved ? 0 : idle + 1; last = c;
+        if(idle > 360){ tell(c, "stuck"); return; }                  // twelve minutes with nothing moving
+        // Nothing in flight and more to go — or a batch that has sat for a minute, which only a new claim clears.
+        if(!waking && ((!c.sending && c.queued) || (idle && idle % 30 === 0))){
+          if(atWake && !c.sending && c.sent === atWake.sent && c.failed > atWake.failed){ tell(c, "refused"); return; }
+          atWake = c; waking = wakeSender().finally(() => { waking = null; });
+        }
+        tell(c, "going");
+        await new Promise(r => setTimeout(r, 2000));
+      }
+    } finally { PUMPS.delete(id); }
+  })();
+  PUMPS.set(id, me);
+  return me.done;
+}
+
+// A campaign that has been sent: how it went, what did not go and why.
+async function openCampaign(id, run, skipped){
+  let c = await q(db.from("v_campaign").select("*").eq("id", id).single());
+  const d = dialog(`<div class="dhead"><h2>${esc(c.subject)}</h2></div>
+    <div class="dbody"><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:4px 20px">
+      <div id="campgo"></div>
+      <div>${campInbox(c)}${campFrame}</div></div></div>
+    <div class="dfoot"><div class="left">${CAN_WRITE ? `<button type="button" class="ghost" data-act="again">Use as a new draft</button>` : ""}</div>
+      <button type="button" data-act="close">Close</button></div>`, true);
+  q(db.rpc("campaign_preview", { p: Object.fromEntries(CAMP_FIELDS.map(k => [k, c[k]])) })).then(h => { d.querySelector("iframe").srcdoc = h; }).catch(e => console.warn("preview", e));
+  const paint = async why => {
+    const left = campLeft(c), going = why === "going";
+    let fails = [];
+    if(c.failed && !going) fails = await q(db.from("v_mail").select("to_email,error").eq("campaign_id", id).eq("status", "failed").order("to_email").limit(1000));
+    const retry = fails.filter(m => !/^The sender stopped part-way/.test(m.error || "")).length;
+    if(!d.isConnected) return;
+    d.querySelector("#campgo").innerHTML = `
+      <p style="margin:12px 0 6px;font-size:15px"><b>${going ? "Sending…" : left ? "Not finished" : "Sent"}</b> ${c.sent} of ${c.recipients}${c.sent_at ? ` · ${fmtWhen(c.sent_at)}` : ""}</p>
+      <progress max="${c.recipients || 1}" value="${c.sent + c.failed}" style="width:100%"></progress>
+      ${going ? `<p class="lede" style="margin:8px 0 0">Keep this page open until it finishes: it goes ten at a time. ${left} to go.</p>` : ""}
+      ${skipped ? `<p class="gap">${skipped} subscribed address${skipped === 1 ? " was" : "es were"} left out: not an address mail can go to. Find ${skipped === 1 ? "it" : "them"} in the list and correct ${skipped === 1 ? "it" : "them"}.</p>` : ""}
+      ${why === "refused" ? `<p class="gap"><b>Stopped: the mailbox refused the last batch.</b> ${left} still to go. The reason is below. A free Gmail mailbox sends about 500 emails a day; if that is it, carry on tomorrow.</p>` : ""}
+      ${why === "stuck" ? `<p class="gap"><b>Nothing has moved for some minutes.</b> ${left} still to go. Check the connection and carry on.</p>` : ""}
+      ${!going && left && CAN_WRITE ? `<p><button type="button" data-act="go">Carry on sending — ${left} to go</button></p>` : ""}
+      ${fails.length ? `<h3>Not sent — ${c.failed}</h3>
+        ${retry && CAN_WRITE && !going ? `<p><button type="button" class="ghost small" data-act="retry">Try ${retry === 1 ? "it" : "these " + retry} again</button></p>` : ""}
+        <div style="max-height:260px;overflow:auto"><table><tbody>${fails.map(m => `<tr><td>${esc(m.to_email)}</td><td><small>${esc(m.error || "")}</small></td></tr>`).join("")}</tbody></table></div>` : ""}
+      ${!going && !left && !c.failed ? `<p class="lede" style="margin:8px 0 0">Every copy went. Replies come to ${esc(S.biz?.email || "the farm's mailbox")}; a bounce comes back there too — mark that address bounced in the list.</p>` : ""}`;
+  };
+  const pump = async () => {
+    let why;
+    try { await pumpCampaign(id, (now, w) => { c = now; why = w; if(w) paint(w); }); }
+    catch(e){ console.error(e); why = "stuck"; }
+    try { c = await q(db.from("v_campaign").select("*").eq("id", id).single()); } catch(e){ console.warn(e); }
+    await paint(campLeft(c) ? (why === "refused" ? "refused" : "stuck") : null);
+    try { await reload("camps"); } catch(e){ console.warn(e); }
+    if(S.tab === "mailing" && !d.isConnected) render();
+  };
+  d.addEventListener("click", safe(async e => {
+    const a = e.target.closest("[data-act]")?.dataset; if(!a) return;
+    if(a.act === "close"){ d.close(); await reload("camps", "subs"); render(); }
+    if(a.act === "go") pump();
+    if(a.act === "retry"){ await q(db.rpc("campaign_retry", { p_campaign: id })); pump(); }
+    if(a.act === "again"){ d.close(); await reload("camps", "subs"); render(); editCampaign(null, Object.fromEntries(CAMP_FIELDS.map(k => [k, c[k]]))); }
+  }));
+  await paint(PUMPS.has(id) ? "going" : undefined);
+  if((run && campLeft(c)) || PUMPS.has(id)) pump();    // just sent — or still going from before this was closed
+}
+
 // ── harvests ────────────────────────────────────────────────────
-const HARV_SPEC = [["code", "Code"], ["kind", "Kind", "sel", [["beef", "Beef"], ["lamb", "Lamb"]]], ["title", "Title"], ["status", "On the website", "sel", HSTATUS],
+const HARV_SPEC =[["code", "Code"], ["kind", "Kind", "sel", [["beef", "Beef"], ["lamb", "Lamb"]]], ["title", "Title"], ["status", "On the website", "sel", HSTATUS],
   ["h1", "Dates", "head"], ["harvest_on", "Harvest", "date"], ["butcher_on", "Butchering", "date"], ["pickup_on", "Pick-up", "date"],
   ["delivery_on", "Local delivery", "date"], ["interstate_on", "Interstate delivery", "date"], ["interstate_note", "Interstate — where"],
   ["h2", "Butcher and pick-up", "head"], ["butcher_name", "Butcher"], ["pickup_place", "Pick-up place"], ["pickup_hours", "Pick-up hours"],
@@ -1506,6 +1706,8 @@ function viewProducts(){
 
 // ── settings ────────────────────────────────────────────────────
 const BIZ_SPEC = [["abn", "ABN"], ["phone", "Phone"], ["email", "Email"], ["website", "Website"], ["invoice_terms_days", "Invoice due after, days", "int"],
+  // The top of an email to the mailing list (83). An email cannot load a file from these pages: it needs a web address.
+  ["mail_logo_url", "Logo on emails to the list — web address", "text", 'placeholder="https://…/logo.jpg"'],
   ["order_prefix", "Order prefix"], ["first_invoice_no", "Invoice numbers start at", "int"],
   ["payment_details", "Payment details — printed on every invoice, exactly as typed", "area", 5],
   // Not the letterhead: where the carrier picks the cartons up (78). It is the same place every harvest, so it is typed once.
@@ -1552,6 +1754,8 @@ $("#out").addEventListener("click", safe(async e => {
   if(a.act === "newsub") editSubscriber(null);
   if(a.act === "sub") editSubscriber(a.id);
   if(a.act === "importsub") importSubscribers();
+  if(a.act === "newcamp") editCampaign(null);
+  if(a.act === "camp"){ const c = S.camps.find(x => x.id === a.id); if(c.status === "sent" || !CAN_WRITE) await openCampaign(a.id); else editCampaign(a.id); }
   if(a.act === "copysubs" || a.act === "csvsubs"){
     const yes = mailingShown().filter(r => r.status === "subscribed");
     if(a.act === "copysubs"){ await navigator.clipboard.writeText(yes.map(r => r.email).join(", ")); el.textContent = "Copied"; }

@@ -11,6 +11,10 @@
 //   SMTP           give each to the mailbox
 //   mail_done()    it went / it did not, and why
 //
+// An email to the mailing list (migration 83) is the same thing three
+// hundred times: one row each, claimed ten to a call, after anything else
+// that is waiting. Sales keeps calling until the queue is empty.
+//
 // It takes no input. Calling it with nothing queued does nothing; calling
 // it twice at once sends nothing twice (the claim is a lock). So it is
 // safe for the website to call with the public key after an order, and
@@ -58,6 +62,7 @@ type Mail = {
   subject: string;
   body_text: string;
   body_html: string;
+  unsubscribe_url: string | null; // an email to the mailing list carries its reader's own (migration 83)
 };
 
 const CORS = {
@@ -122,13 +127,16 @@ function who(name: string | null, email: string): string {
 
 // The same test the database applies before it queues (mail_put).
 const ADDRESS = /^[^@\s<>,;:"()\[\]\\]+@[a-z0-9.-]+\.[a-z]{2,}$/;
+// An unsubscribe link goes into a header: one line, https, nothing that closes the bracket.
+const UNSUB = /^https:\/\/[^\s<>]{1,400}$/;
 
 function message(m: Mail): string {
   const b = "=_" + crypto.randomUUID().replace(/-/g, "").slice(0, 20);
   const part = (type: string, body: string) =>
     `--${b}\r\nContent-Type: ${type}; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n` +
     lines76(b64s(crlf(body))) + "\r\n";
-  const html = '<!doctype html><html><head><meta charset="utf-8"></head>' +
+  const html = '<!doctype html><html><head><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width, initial-scale=1"></head>' +
     `<body style="margin:0;padding:16px;background:#ffffff">${m.body_html}</body></html>`;
   const head = [
     `From: ${who(m.from_name, m.from_email)}`,
@@ -136,6 +144,11 @@ function message(m: Mail): string {
     ...(m.reply_to && ADDRESS.test(m.reply_to) ? [`Reply-To: <${m.reply_to}>`] : []),
     `Subject: ${words(m.subject)}`,
     `Date: ${new Date().toUTCString().replace("GMT", "+0000")}`,
+    // To the mailing list: tell the mail program where "Unsubscribe" goes,
+    // and that this is one of many, so nobody's out-of-office answers it.
+    ...(m.unsubscribe_url && UNSUB.test(m.unsubscribe_url)
+      ? [`List-Unsubscribe: <${m.unsubscribe_url}>`, "Precedence: bulk"]
+      : []),
     "MIME-Version: 1.0",
     `Content-Type: multipart/alternative; boundary="${b}"`,
   ]; // no Message-ID: the mailbox gives it one of its own

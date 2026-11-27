@@ -15,8 +15,10 @@
  *        place_order      writes the order, returns its reference
  *      and, when place_order says it queued emails, wakes send-mail.
  *   4. Renders whichever page it is on: the shop home (body data-page="home"),
- *      a product (body data-product="beef"), or the order form
- *      (body data-page="order"). Every other page is plain HTML.
+ *      a product (body data-product="beef"), the order form
+ *      (body data-page="order"), or the page the Unsubscribe link in an
+ *      email opens (body data-page="unsubscribe", which calls a fourth
+ *      function, unsubscribe). Every other page is plain HTML.
  *
  * Two rules that are easy to break:
  *   - Everything from the API goes through esc() before it reaches innerHTML.
@@ -1018,6 +1020,49 @@
     });
   }
 
+  /* ---------------------------------------------------------- leaving the mailing list */
+
+  // /unsubscribe?t=<the subscriber's key>&c=<which email>. Opening the page
+  // changes nothing: it asks, and only the button tells the shop. The key
+  // is taken out of the address bar once read, so it is not left in the
+  // history or passed on by a link from here.
+  function initUnsubscribe() {
+    const q = new URLSearchParams(location.search);
+    const token = (q.get("t") || "").trim(), campaign = (q.get("c") || "").trim();
+    const head = $("#unsub-h"), lede = $("#unsub-lede"), actions = $("#unsub-actions"), fine = $("#unsub-fine"), btn = $("#unsub-btn");
+    if (!head || !lede || !actions || !fine || !btn) return;
+    try { history.replaceState(null, "", location.pathname); } catch (e) { /* the page still works */ }
+
+    const byEmail = "email " + mailto(EMAIL) + " with the word unsubscribe and we’ll take you off the list.";
+    const say = (h, l, f) => { head.textContent = h; lede.textContent = l; fine.innerHTML = f || ""; };
+
+    if (!token) {
+      say("Unsubscribe", "This page is opened from the Unsubscribe link at the foot of one of our emails.",
+          "Came here another way? You can " + byEmail);
+      return;
+    }
+    actions.hidden = false;
+    btn.addEventListener("click", () => {
+      btn.disabled = true;
+      fine.textContent = "One moment…";
+      rpc("unsubscribe", { p_token: token, p_campaign: campaign || null }).then((r) => {
+        actions.hidden = true;
+        if (r && r.ok && r.test) {
+          say("That link works", "This was the link from a test email, so nobody has been unsubscribed.");
+        } else if (r && r.ok) {
+          say("You’re unsubscribed", "We won’t email you about harvests again. Thank you for having been on the list.",
+              "Didn’t mean to? Just " + byEmail.replace("unsubscribe and we’ll take you off", "subscribe and we’ll put you back on"));
+        } else {
+          say("We couldn’t find you", "That link didn’t match anyone on the list. It may be from a very old email.",
+              "To be sure, " + byEmail);
+        }
+      }).catch(() => {
+        btn.disabled = false;
+        fine.innerHTML = "That didn’t go through. Try again in a moment, or " + byEmail;
+      });
+    });
+  }
+
   /* ---------------------------------------------------------- go */
 
   function boot() {
@@ -1026,6 +1071,7 @@
     if (b.dataset.page === "home") initHome();
     if (b.dataset.product) initProduct(b.dataset.product);
     if (b.dataset.page === "order") initOrder();
+    if (b.dataset.page === "unsubscribe") initUnsubscribe();
   }
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);

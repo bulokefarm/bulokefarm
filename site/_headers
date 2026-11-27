@@ -51,6 +51,11 @@
 /lamb-recipes
   Cache-Control: no-cache, must-revalidate
 
+# The link carries one subscriber's key: it is not passed on to anything the page loads.
+/unsubscribe
+  Cache-Control: no-cache, must-revalidate
+  Referrer-Policy: no-referrer
+
 /*.html
   Cache-Control: no-cache, must-revalidate
 
