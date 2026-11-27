@@ -747,6 +747,7 @@ rebuild, so anything depending on imported records has to be a seed.
 | 81 | Orders from before: `past_order` and `import_past_orders()`. What the old shop recorded, tied to customers by email, kept apart from `customer_order` |
 | 82 | A cut sheet as changed for one order: `order_line.sheet_marks` (a line not required, an instruction reworded) and `butcher_comment`; `butcher_sheet_change()` for the farm and the butcher, `sheet_marks_on()` to lay the changes over the product's sheet. `butcher_sheet()` replaced whole to carry them |
 | 83 | Writing to the mailing list: `campaign` and `v_campaign`; `campaign_write()` turns its parts into the email, `campaign_preview()`, `campaign_test()`, `campaign_send()` (one row in `mail` per subscriber, once) and `campaign_retry()`; `subscriber.token` and `unsubscribe()`, the one function here a stranger may call; `mail.campaign_id`, `subscriber_id` and `unsubscribe_url`; `farm_business.mail_logo_url`. `mail_claim()` replaced whole so the list goes last |
+| 84 | Delivery dates in the order email are "from" dates, as on the website: the carrier delivers from the harvest's delivery day on, by its run for each area. `queue_order_mail()` replaced whole with those two lines changed; an order with a delivery day of its own still says that day |
 
 ### Seeds
 
