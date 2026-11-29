@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict 2rLtf0WTyxwZWDEYccvogN5Tuvi8xhQGLC40aopK84EVNLDXwFtdxmTVFmJPbTl
+\restrict GEyKprLfHymmiVILh25gQpImzsCZqtJaHjHSSYXnpgOTKTw2gcifUlCstwjja4y
 
 -- Dumped from database version 17.6
 -- Dumped by pg_dump version 17.12 (Ubuntu 17.12-1.pgdg26.04+1)
@@ -741,6 +741,316 @@ begin
     'comment_by', (select case when fm.role::text = 'butcher' then 'butcher' else 'farm' end
                      from farm_member fm where fm.user_id = l.butcher_comment_by and fm.farm_id = fid),
     'butcher_note', l.butcher_note);
+end $_$;
+
+
+--
+-- Name: campaign_part_html(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.campaign_part_html(p text) RETURNS text
+    LANGUAGE sql IMMUTABLE
+    SET search_path TO 'public'
+    AS $$
+  select coalesce(string_agg(
+           case when s.x ~ '^##\s+'
+                then '<p style="margin:24px 0 10px;font-family:Georgia,''Times New Roman'',serif;font-size:20px;line-height:1.3;font-weight:bold;color:#16211b">'
+                     || html_esc(regexp_replace(s.x, '^##\s+', '')) || '</p>'
+                else '<p style="margin:0 0 16px">' || rich_line(s.x) || '</p>' end,
+           '' order by s.n), '')
+    from (select btrim(t.x, E' \n\t') as x, t.n
+            from regexp_split_to_table(coalesce(p, ''), E'\n[ \t]*\n+') with ordinality as t(x, n)) s
+   where s.x <> ''
+$$;
+
+
+--
+-- Name: campaign_part_text(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.campaign_part_text(p text) RETURNS text
+    LANGUAGE sql IMMUTABLE
+    SET search_path TO 'public'
+    AS $$
+  select coalesce(string_agg(plain_line(s.x), E'\n\n' order by s.n), '')
+    from (select btrim(t.x, E' \n\t') as x, t.n
+            from regexp_split_to_table(coalesce(p, ''), E'\n[ \t]*\n+') with ordinality as t(x, n)) s
+   where s.x <> ''
+$$;
+
+
+--
+-- Name: campaign_preview(jsonb); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.campaign_preview(p jsonb) RETURNS text
+    LANGUAGE plpgsql STABLE SECURITY DEFINER
+    SET search_path TO 'public'
+    AS $$
+declare
+  fid uuid := current_farm();
+  r   record;
+begin
+  if fid is null or not can_read() then
+    raise exception 'Only someone on this farm can see its email';
+  end if;
+  select * into r from campaign_write(fid, p);
+  return '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><base target="_blank"></head>'
+      || '<body style="margin:0;padding:16px;background:#ffffff">'
+      || replace(r.h, '%%UNSUBSCRIBE%%', '#') || '</body></html>';
+end $$;
+
+
+--
+-- Name: campaign_retry(uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.campaign_retry(p_campaign uuid) RETURNS integer
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public'
+    AS $$
+declare
+  n int;
+begin
+  if current_farm() is null or not can_write() then
+    raise exception 'Only someone who records for this farm can send its email';
+  end if;
+  update mail m set status = 'queued', queued_at = now(), error = null
+   where m.campaign_id = p_campaign and m.farm_id = current_farm() and m.status = 'failed'
+     and coalesce(m.error, '') not like 'The sender stopped part-way%'
+     -- and never to someone who has left the list since
+     and exists (select 1 from subscriber s where s.id = m.subscriber_id and s.status = 'subscribed');
+  get diagnostics n = row_count;
+  return n;
+end $$;
+
+
+--
+-- Name: campaign_send(uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.campaign_send(p_campaign uuid) RETURNS jsonb
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public'
+    AS $_$
+declare
+  ok     constant text := '^[^@\s<>,;:"()\[\]\\]+@[a-z0-9.-]+\.[a-z]{2,}$';
+  fid    uuid := current_farm();
+  c      campaign;
+  r      record;
+  v_from text;
+  v_name text;
+  v_base text;
+  n_all  int;
+  n      int;
+begin
+  if fid is null or not can_write() then
+    raise exception 'Only someone who records for this farm can send its email';
+  end if;
+  -- Locked, so two presses are one send: the second waits, then finds it sent.
+  select * into c from campaign where id = p_campaign and farm_id = fid for update;
+  if not found then
+    raise exception 'No such campaign on this farm';
+  end if;
+  if c.status <> 'draft' then
+    raise exception 'This was already sent, on %', to_char(c.sent_at at time zone 'Australia/Melbourne', 'FMDD FMMonth YYYY at HH24:MI');
+  end if;
+
+  select nullif(lower(btrim(b.email)), ''), f.name into v_from, v_name
+    from farm f left join farm_business b on b.farm_id = f.id
+   where f.id = fid;
+  if v_from is null then
+    raise exception 'Add the farm''s email address in Sales → Settings first';
+  end if;
+  v_base := campaign_unsub_base(fid);
+  if v_base is null then
+    raise exception 'Add the website in Sales → Settings first: the unsubscribe link in every email opens a page there';
+  end if;
+
+  select * into r from campaign_write(fid, to_jsonb(c));
+  select count(*) into n_all from subscriber s where s.farm_id = fid and s.status = 'subscribed';
+
+  insert into mail (farm_id, kind, campaign_id, subscriber_id, from_email, from_name,
+                    to_email, to_name, subject, body_text, body_html, unsubscribe_url)
+  select fid, 'campaign', c.id, s.id, v_from, v_name,
+         lower(btrim(s.email)),
+         nullif(btrim(regexp_replace(concat_ws(' ', s.first_name, s.last_name), '[\r\n\t]+', ' ', 'g')), ''),
+         left(btrim(regexp_replace(c.subject, '[\r\n\t]+', ' ', 'g')), 200),
+         replace(r.t, '%%UNSUBSCRIBE%%', u.link),
+         replace(r.h, '%%UNSUBSCRIBE%%', html_esc(u.link)),
+         u.link
+    from subscriber s
+   cross join lateral (select v_base || '?t=' || s.token || '&c=' || c.id as link) u
+   where s.farm_id = fid and s.status = 'subscribed'
+     and length(btrim(s.email)) <= 200 and lower(btrim(s.email)) ~ ok;
+  get diagnostics n = row_count;
+  if n = 0 then
+    raise exception 'Nobody on the mailing list is subscribed';
+  end if;
+
+  update campaign set status = 'sent', sent_at = now(), sent_by = auth.uid(), recipients = n
+   where id = c.id;
+  return jsonb_build_object('queued', n, 'skipped', n_all - n);
+end $_$;
+
+
+--
+-- Name: campaign_test(uuid, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.campaign_test(p_campaign uuid, p_to text DEFAULT NULL::text) RETURNS uuid
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public'
+    AS $$
+declare
+  fid    uuid := current_farm();
+  c      campaign;
+  r      record;
+  v_base text;
+  v_link text;
+  mid    uuid;
+begin
+  if fid is null or not can_write() then
+    raise exception 'Only someone who records for this farm can send its email';
+  end if;
+  select * into c from campaign where id = p_campaign and farm_id = fid;
+  if not found then
+    raise exception 'No such campaign on this farm';
+  end if;
+  v_base := campaign_unsub_base(fid);
+  if v_base is null then
+    raise exception 'Add the website in Sales → Settings first: the unsubscribe link in every email opens a page there';
+  end if;
+  v_link := v_base || '?t=test';
+  select * into r from campaign_write(fid, to_jsonb(c));
+  mid := mail_put(fid, 'test', null, null,
+                  coalesce(nullif(btrim(p_to), ''), (select b.email from farm_business b where b.farm_id = fid)),
+                  null, null, c.subject,
+                  replace(r.t, '%%UNSUBSCRIBE%%', v_link), replace(r.h, '%%UNSUBSCRIBE%%', html_esc(v_link)));
+  update mail set unsubscribe_url = v_link where id = mid;
+  return mid;
+end $$;
+
+
+--
+-- Name: campaign_unsub_base(uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.campaign_unsub_base(p_farm uuid) RETURNS text
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'public'
+    AS $$
+  select 'https://' || nullif(btrim(regexp_replace(lower(b.website), '^https?://', ''), ' /'), '') || '/unsubscribe'
+    from farm_business b where b.farm_id = p_farm
+$$;
+
+
+--
+-- Name: campaign_write(uuid, jsonb); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.campaign_write(p_farm uuid, p jsonb, OUT t text, OUT h text) RETURNS record
+    LANGUAGE plpgsql STABLE SECURITY DEFINER
+    SET search_path TO 'public'
+    AS $_$
+declare
+  ph      constant text := '%%UNSUBSCRIBE%%';
+  sans    constant text := '-apple-system,''Segoe UI'',Helvetica,Arial,sans-serif';
+  serif   constant text := 'Georgia,''Times New Roman'',serif';
+  f       farm%rowtype;
+  b       farm_business%rowtype;
+  v_prev  text := nullif(btrim(p ->> 'preview'), '');
+  v_head  text := nullif(btrim(p ->> 'heading'), '');
+  v_lead  text := nullif(btrim(p ->> 'lead'), '');
+  v_photo text := nullif(btrim(p ->> 'photo_url'), '');
+  v_body  text := replace(coalesce(p ->> 'body', ''), E'\r', '');
+  v_label text := nullif(btrim(p ->> 'button_label'), '');
+  v_url   text := nullif(btrim(p ->> 'button_url'), '');
+  v_site  text;
+  v_logo  text;
+  parts   text[];
+  rest    text;
+  btn_h   text := '';
+  btn_t   text := '';
+begin
+  select * into f from farm where id = p_farm;
+  select * into b from farm_business where farm_id = p_farm;
+  v_site := 'https://' || nullif(btrim(regexp_replace(lower(b.website), '^https?://', ''), ' /'), '');
+  v_logo := case when b.mail_logo_url ~ '^https://[^\s<>"]+$' then b.mail_logo_url end;
+
+  -- Anything that is not a plain https address is not used at all.
+  if v_photo !~ '^https://[^\s<>"]+$' then v_photo := null; end if;
+  if v_url !~ '^(https://|mailto:)[^\s<>"]+$' then v_url := null; end if;
+
+  if v_label is not null and v_url is not null then
+    btn_h := '<table role="presentation" align="center" cellpadding="0" cellspacing="0" style="margin:10px auto 26px"><tr>'
+          || '<td align="center" bgcolor="#1d5c33" style="background:#1d5c33;border-radius:4px">'
+          || '<a href="' || html_esc(v_url) || '" style="display:inline-block;padding:15px 34px;font-family:' || sans
+          || ';font-size:17px;font-weight:bold;color:#ffffff;text-decoration:none">' || html_esc(v_label) || '</a>'
+          || '</td></tr></table>';
+    btn_t := v_label || ': ' || v_url;
+  end if;
+
+  -- The button goes where a line says [button]; otherwise after the message.
+  parts := regexp_split_to_array(v_body, '(^|\n)[ \t]*\[button\][ \t]*(\n|$)', 'i');
+  rest  := array_to_string(parts[2:], E'\n\n');
+
+  t := concat_ws(E'\n\n',
+         v_head, v_lead,
+         nullif(campaign_part_text(parts[1]), ''),
+         nullif(btn_t, ''),
+         nullif(campaign_part_text(rest), ''),
+         '--' || E'\n' || concat_ws(E'\n', f.name,
+                    nullif(concat_ws(' · ', nullif(b.email, ''), nullif(b.website, '')), '')),
+         'You are receiving this because you are on the ' || f.name || ' mailing list.' || E'\n'
+           || 'To stop: ' || ph);
+
+  h := coalesce('<div style="display:none;max-height:0;overflow:hidden;mso-hide:all;font-size:1px;line-height:1px;color:#ffffff">'
+                || html_esc(v_prev) || '</div>', '')
+    || '<table role="presentation" align="center" width="600" cellpadding="0" cellspacing="0" '
+    || 'style="width:100%;max-width:600px;margin:0 auto;border-collapse:collapse;border:1px solid #dfe4dc;background:#ffffff">'
+
+    -- who it is from
+    || '<tr><td align="center" style="padding:26px 24px 14px;font-family:' || serif || ';font-size:22px;font-weight:bold;color:#16211b">'
+    || coalesce('<a href="' || html_esc(v_site) || '/" style="text-decoration:none;color:#16211b">', '')
+    || coalesce('<img src="' || html_esc(v_logo) || '" width="132" alt="' || html_esc(f.name)
+                || '" style="display:block;border:0;width:132px;height:auto;margin:0 auto">', html_esc(f.name))
+    || case when v_site is not null then '</a>' else '' end
+    || '</td></tr>'
+
+    -- the heading and the line under it
+    || case when v_head is null and v_lead is null then '' else
+         '<tr><td align="center" style="padding:8px 28px 22px;font-family:' || serif || ';color:#16211b">'
+         || coalesce('<h1 style="margin:0 0 10px;font-size:34px;line-height:1.15;font-weight:bold;color:#16211b">' || html_esc(v_head) || '</h1>', '')
+         || coalesce('<p style="margin:0;font-size:19px;line-height:1.4;color:#16211b">' || html_esc(v_lead) || '</p>', '')
+         || '</td></tr>' end
+
+    -- the photograph, which goes where the button goes
+    || coalesce('<tr><td style="padding:0">'
+         || coalesce('<a href="' || html_esc(coalesce(v_url, v_site || '/')) || '">', '')
+         || '<img src="' || html_esc(v_photo) || '" width="600" alt="' || coalesce(html_esc(v_head), '')
+         || '" style="display:block;border:0;width:100%;max-width:600px;height:auto">'
+         || case when coalesce(v_url, v_site) is not null then '</a>' else '' end
+         || '</td></tr>', '')
+
+    -- the message
+    -- (a long web address must wrap, or it pushes the whole email wider than a phone)
+    || '<tr><td style="padding:28px 28px 12px;font-family:' || sans || ';font-size:16px;line-height:1.6;color:#2b352f;overflow-wrap:anywhere;word-break:break-word">'
+    || campaign_part_html(parts[1]) || btn_h || campaign_part_html(rest)
+    || '</td></tr>'
+
+    -- who sent it, why you have it, and how to stop it
+    || '<tr><td align="center" style="padding:20px 28px 24px;background:#16211b;font-family:' || sans
+    || ';font-size:12px;line-height:1.6;color:#aab7af;overflow-wrap:anywhere;word-break:break-word">'
+    || '<p style="margin:0 0 8px;color:#ffffff"><b>' || html_esc(f.name) || '</b>'
+    || coalesce(' &nbsp;&middot;&nbsp; <a href="' || html_esc(v_site) || '/" style="color:#ffffff;text-decoration:none">'
+                || html_esc(regexp_replace(v_site, '^https://', '')) || '</a>', '')
+    || coalesce(' &nbsp;&middot;&nbsp; <a href="mailto:' || html_esc(nullif(b.email, '')) || '" style="color:#ffffff;text-decoration:none">'
+                || html_esc(b.email) || '</a>', '')
+    || '</p>'
+    || '<p style="margin:0 0 8px">You are receiving this because you are on the ' || html_esc(f.name) || ' mailing list.</p>'
+    || '<p style="margin:0"><a href="' || ph || '" style="color:#aab7af">Unsubscribe</a></p>'
+    || '</td></tr></table>';
 end $_$;
 
 
@@ -1662,6 +1972,72 @@ begin
 end $$;
 
 
+--
+-- Name: mail_card(uuid, text, text, text, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.mail_card(p_farm uuid, p_preview text, p_head text, p_lead text, p_inner text) RETURNS text
+    LANGUAGE plpgsql STABLE SECURITY DEFINER
+    SET search_path TO 'public'
+    AS $_$
+declare
+  sans    constant text := '-apple-system,''Segoe UI'',Helvetica,Arial,sans-serif';
+  serif   constant text := 'Georgia,''Times New Roman'',serif';
+  f       farm%rowtype;
+  b       farm_business%rowtype;
+  v_site  text;
+  v_logo  text;
+  v_tel   text;
+  v_head  text := nullif(btrim(coalesce(p_head, '')), '');
+  v_lead  text := nullif(btrim(coalesce(p_lead, '')), '');
+begin
+  select * into f from farm where id = p_farm;
+  select * into b from farm_business where farm_id = p_farm;
+  v_site := 'https://' || nullif(btrim(regexp_replace(lower(b.website), '^https?://', ''), ' /'), '');
+  v_logo := case when b.mail_logo_url ~ '^https://[^\s<>"]+$' then b.mail_logo_url end;
+  v_tel  := nullif(regexp_replace(coalesce(b.phone, ''), '[^0-9+]', '', 'g'), '');
+
+  return coalesce('<div style="display:none;max-height:0;overflow:hidden;mso-hide:all;font-size:1px;line-height:1px;color:#ffffff">'
+                  || html_esc(nullif(btrim(coalesce(p_preview, '')), '')) || '</div>', '')
+    || '<table role="presentation" align="center" width="600" cellpadding="0" cellspacing="0" '
+    || 'style="width:100%;max-width:600px;margin:0 auto;border-collapse:collapse;border:1px solid #dfe4dc;background:#ffffff">'
+
+    -- who it is from
+    || '<tr><td align="center" style="padding:26px 24px 14px;font-family:' || serif || ';font-size:22px;font-weight:bold;color:#16211b">'
+    || coalesce('<a href="' || html_esc(v_site) || '/" style="text-decoration:none;color:#16211b">', '')
+    || coalesce('<img src="' || html_esc(v_logo) || '" width="132" alt="' || html_esc(f.name)
+                || '" style="display:block;border:0;width:132px;height:auto;margin:0 auto">', html_esc(f.name), '')
+    || case when v_site is not null then '</a>' else '' end
+    || '</td></tr>'
+
+    -- the heading and the line under it
+    || case when v_head is null and v_lead is null then '' else
+         '<tr><td align="center" style="padding:8px 28px 22px;font-family:' || serif || ';color:#16211b">'
+         || coalesce('<h1 style="margin:0 0 10px;font-size:30px;line-height:1.2;font-weight:bold;color:#16211b">'
+                     || html_esc(v_head) || '</h1>', '')
+         || coalesce('<p style="margin:0;font-size:18px;line-height:1.4;color:#16211b">' || v_lead || '</p>', '')
+         || '</td></tr>' end
+
+    -- the words
+    || '<tr><td style="padding:22px 28px 10px;border-top:1px solid #dfe4dc;font-family:' || sans
+    || ';font-size:16px;line-height:1.6;color:#2b352f;overflow-wrap:anywhere;word-break:break-word">'
+    || coalesce(p_inner, '')
+    || '</td></tr>'
+
+    -- who it is from, again, where a reader looks for it
+    || '<tr><td align="center" style="padding:20px 28px 22px;background:#16211b;font-family:' || sans
+    || ';font-size:12px;line-height:1.6;color:#aab7af;overflow-wrap:anywhere;word-break:break-word">'
+    || '<p style="margin:0;color:#ffffff"><b>' || coalesce(html_esc(f.name), '') || '</b>'
+    || coalesce(' &nbsp;&middot;&nbsp; <a href="tel:' || html_esc(v_tel) || '" style="color:#ffffff;text-decoration:none">'
+                || html_esc(nullif(btrim(b.phone), '')) || '</a>', '')
+    || coalesce(' &nbsp;&middot;&nbsp; <a href="mailto:' || html_esc(nullif(btrim(b.email), ''))
+                || '" style="color:#ffffff;text-decoration:none">' || html_esc(nullif(btrim(b.email), '')) || '</a>', '')
+    || coalesce(' &nbsp;&middot;&nbsp; <a href="' || html_esc(v_site) || '/" style="color:#ffffff;text-decoration:none">'
+                || html_esc(nullif(btrim(b.website), '')) || '</a>', '')
+    || '</p></td></tr></table>';
+end $_$;
+
+
 SET default_tablespace = '';
 
 SET default_table_access_method = heap;
@@ -1692,7 +2068,10 @@ CREATE TABLE public.mail (
     queued_at timestamp with time zone DEFAULT now() NOT NULL,
     claimed_at timestamp with time zone,
     sent_at timestamp with time zone,
-    CONSTRAINT mail_kind_check CHECK ((kind = ANY (ARRAY['order'::text, 'order_notice'::text, 'invoice'::text, 'test'::text]))),
+    campaign_id uuid,
+    subscriber_id uuid,
+    unsubscribe_url text,
+    CONSTRAINT mail_kind_check CHECK ((kind = ANY (ARRAY['order'::text, 'order_notice'::text, 'invoice'::text, 'test'::text, 'campaign'::text]))),
     CONSTRAINT mail_status_check CHECK ((status = ANY (ARRAY['queued'::text, 'sending'::text, 'sent'::text, 'failed'::text])))
 );
 
@@ -1702,6 +2081,13 @@ CREATE TABLE public.mail (
 --
 
 COMMENT ON TABLE public.mail IS 'Every email the system was asked to send, the words it used, and whether it went. Written by functions, sent by supabase/functions/send-mail.';
+
+
+--
+-- Name: COLUMN mail.unsubscribe_url; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.mail.unsubscribe_url IS 'For an email to the list: this recipient''s own unsubscribe link, which the sender also gives to the mail program.';
 
 
 --
@@ -1725,7 +2111,7 @@ begin
        set status = 'sending', attempts = m.attempts + 1, claimed_at = now(), error = null
      where m.id in (select q.id from mail q
                      where q.status = 'queued'
-                     order by q.queued_at
+                     order by (q.kind = 'campaign'), q.queued_at
                      limit greatest(least(coalesce(p_limit, 10), 50), 1)
                        for update skip locked)
     returning m.*;
@@ -1790,9 +2176,25 @@ declare
   sums_h text;
   t      text;
   hh     text;
-  td     constant text := 'padding:6px 5px;border-bottom:1px solid #eeeeee;vertical-align:top';
-  th     constant text := 'padding:6px 5px;border-bottom:2px solid #222222;font-size:11px;text-transform:uppercase;letter-spacing:.04em';
-  lab    constant text := 'font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:#666666';
+  body   text;      -- the email, inside its card
+  v_owed text;      -- what is owed and by when, in a line
+  -- A table, the first cell of a line and its figures, the heading over
+  -- each, a small label, a tinted panel: the colours are mail_card()'s.
+  tbl    constant text := 'width="100%" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;'
+                       || 'font-family:-apple-system,''Segoe UI'',Helvetica,Arial,sans-serif;line-height:1.5;color:#2b352f';
+  td0    constant text := 'padding:10px 0;border-bottom:1px solid #dfe4dc;vertical-align:top';
+  td     constant text := 'padding:10px 0 10px 14px;border-bottom:1px solid #dfe4dc;vertical-align:top;white-space:nowrap';
+  th0    constant text := 'padding:8px 0;border-bottom:2px solid #16211b;font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:#5b665f';
+  th     constant text := 'padding:8px 0 8px 14px;border-bottom:2px solid #16211b;font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:#5b665f';
+  lab    constant text := 'font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:#5b665f';
+  sum_l  constant text := 'width:1%;white-space:nowrap;padding:4px 0;color:#5b665f';
+  sum_v  constant text := 'width:1%;white-space:nowrap;padding:4px 0 4px 28px';
+  sum_s  constant text := ';padding-top:10px;border-top:2px solid #16211b;font-weight:bold;color:#16211b';
+  box    constant text := '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+                       || 'style="width:100%;border-collapse:collapse;margin:20px 0 0"><tr>'
+                       || '<td style="padding:12px 16px;background:#f3f6f1;border-left:4px solid #1d5c33;'
+                       || 'font-size:15px;line-height:1.5;color:#2b352f">';
+  box_end constant text := '</td></tr></table>';
 begin
   if current_farm() is null or not can_write() then
     raise exception 'Only someone who records for this farm can send its email';
@@ -1824,20 +2226,21 @@ begin
                     E'\n' order by l.sort),
          -- Four columns, not the printed five: GST sits under the
          -- description, so the amounts still fit on a phone.
-         string_agg('<tr><td style="' || td || '"><b>' || html_esc(l.description) || '</b>'
-                      || '<br><span style="font-size:12px;color:#666666">'
+         string_agg('<tr><td style="' || td0 || '"><b style="color:#16211b">' || html_esc(l.description) || '</b>'
+                      || '<br><span style="font-size:13px;color:#5b665f">'
                       || case when l.gst_rate > 0 then 'plus 10% GST' else 'GST free' end || '</span></td>'
                       || '<td align="right" style="' || td || '">' || qty_text(l.qty) || '</td>'
                       || '<td align="right" style="' || td || '">' || amount_text(l.rate_cents) || '</td>'
-                      || '<td align="right" style="' || td || '">' || amount_text(round(l.qty * l.rate_cents)) || '</td></tr>',
+                      || '<td align="right" style="' || td || ';color:#16211b">' || amount_text(round(l.qty * l.rate_cents)) || '</td></tr>',
                     '' order by l.sort)
     into rows_t, rows_h
     from invoice_line l
    where l.invoice_id = i.id and not l.shipping;
 
   select string_agg(rpad(s.label, 14) || s.val, E'\n' order by s.n),
-         string_agg('<tr><td align="right" style="padding:3px 8px;' || case when s.strong then 'font-weight:bold;border-top:2px solid #222222;padding-top:8px' else 'color:#444444' end || '">' || s.label || '</td>'
-                      || '<td align="right" style="padding:3px 8px;white-space:nowrap;' || case when s.strong then 'font-weight:bold;border-top:2px solid #222222;padding-top:8px' else '' end || '">' || s.val || '</td></tr>',
+         string_agg('<tr><td>&nbsp;</td>'
+                      || '<td align="right" style="' || sum_l || case when s.strong then sum_s else '' end || '">' || s.label || '</td>'
+                      || '<td align="right" style="' || sum_v || case when s.strong then sum_s || ';font-size:18px' else '' end || '">' || s.val || '</td></tr>',
                     '' order by s.n)
     into sums_t, sums_h
     from (values (1, 'Subtotal',  amount_text(i.subtotal_cents), false, true),
@@ -1867,36 +2270,56 @@ begin
     || '----------------------------------------' || E'\n'
     || mail_sign(i.farm_id, true);
 
-  hh := mail_frame(i.farm_id,
-       para_html(v_msg)
-    || '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:24px 0 0;border-top:1px solid #dddddd">'
-    || '<tr><td style="padding:16px 0 10px;font-size:20px;font-weight:bold">Tax Invoice ' || i.invoice_no || '</td>'
-    || '<td align="right" style="padding:16px 0 10px;font-size:13px;color:#444444">Date ' || to_char(i.issued_on, 'DD/MM/YYYY')
-    || coalesce('<br>Due ' || to_char(i.due_on, 'DD/MM/YYYY'), '')
-    || '<br>Order ' || html_esc(i.order_ref) || '</td></tr></table>'
-    || '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:0 0 14px"><tr>'
-    || '<td width="50%" style="vertical-align:top;padding:0 8px 0 0"><span style="' || lab || '">Invoice to</span><br>'
-    || replace(html_esc(i.bill_to), E'\n', '<br>') || '</td>'
-    || '<td width="50%" style="vertical-align:top">'
-    || coalesce('<span style="' || lab || '">Ship to</span><br>' || replace(html_esc(nullif(i.ship_to, '')), E'\n', '<br>'), '')
-    || '</td></tr></table>'
-    || coalesce('<p style="margin:0 0 14px;font-size:13px;color:#444444">'
+  -- The same invoice as the text above, in the farm's card (mail_card):
+  -- the message, when it is dated and what order it is for, who it is
+  -- to, the lines and the totals, how to pay as a panel, and whose
+  -- invoice it is with the street address and the ABN.
+  v_owed := case when i.due_cents > 0
+                 then 'A' || money_text(i.due_cents) || ' due' || coalesce(' by ' || day_text(i.due_on), '')
+                 when i.paid_cents > 0 then 'Paid in full' end;
+
+  body := para_html(v_msg)
+    || '<table role="presentation" ' || tbl || ';margin:8px 0 0;border-bottom:1px solid #dfe4dc;font-size:16px">'
+    || coalesce((select string_agg('<tr><td style="padding:9px 12px 9px 0;border-top:1px solid #dfe4dc;color:#5b665f">' || x.label || '</td>'
+                                   || '<td align="right" style="padding:9px 0;border-top:1px solid #dfe4dc;white-space:nowrap;'
+                                   || 'font-weight:bold;color:#16211b">' || html_esc(x.val) || '</td></tr>', '' order by x.n)
+                   from (values (1, 'Date',  to_char(i.issued_on, 'DD/MM/YYYY')),
+                                (2, 'Due',   to_char(i.due_on, 'DD/MM/YYYY')),
+                                (3, 'Order', i.order_ref)) as x(n, label, val)
+                  where x.val is not null), '')
+    || '</table>'
+    || '<table role="presentation" ' || tbl || ';margin:18px 0 0;font-size:15px"><tr>'
+    || '<td valign="top" style="padding:0 12px 0 0' || case when nullif(i.ship_to, '') is not null then ';width:50%' else '' end || '">'
+    || '<span style="' || lab || '">Invoice to</span><br>' || replace(html_esc(coalesce(i.bill_to, '')), E'\n', '<br>') || '</td>'
+    || coalesce('<td valign="top" style="width:50%"><span style="' || lab || '">Ship to</span><br>'
+                || replace(html_esc(nullif(i.ship_to, '')), E'\n', '<br>') || '</td>', '')
+    || '</tr></table>'
+    || coalesce('<p style="margin:14px 0 0;font-size:14px;color:#5b665f">'
                 || html_esc(nullif(concat_ws(' · ', 'Ship date ' || to_char(i.ship_on, 'DD/MM/YYYY'),
                                                      'Ship via ' || nullif(i.ship_via, ''),
                                                      'Tracking no. ' || nullif(i.tracking, '')), ''))
                 || '</p>', '')
-    || '<table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:0 0 10px">'
-    || '<tr><th align="left" style="' || th || '">Description</th><th align="right" style="' || th || '">Qty</th>'
+    || '<table ' || tbl || ';margin:20px 0 0;font-size:15px">'
+    || '<tr><th align="left" style="' || th0 || '">Description</th><th align="right" style="' || th || '">Qty</th>'
     || '<th align="right" style="' || th || '">Rate</th>'
     || '<th align="right" style="' || th || '">Amount</th></tr>'
     || coalesce(rows_h, '') || '</table>'
-    || '<table role="presentation" align="right" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:0 0 18px">'
-    || sums_h || '</table>'
-    || '<div style="clear:both;height:1px;line-height:1px">&nbsp;</div>'
-    || coalesce('<p style="margin:14px 0 14px"><b>Payment details</b><br>'
-                || replace(html_esc(nullif(b.payment_details, '')), E'\n', '<br>') || '</p>', '')
-    || coalesce(para_html(nullif(i.note, '')), ''),
-    true);
+    || '<table role="presentation" ' || tbl || ';margin:8px 0 0;font-size:15px">' || sums_h || '</table>'
+    || coalesce(box || '<b style="color:#16211b">Payment details</b><br>'
+                    || replace(html_esc(nullif(b.payment_details, '')), E'\n', '<br>') || box_end, '')
+    || coalesce('<div style="margin:18px 0 0">' || nullif(para_html(nullif(i.note, '')), '') || '</div>', '')
+    || '<p style="margin:22px 0 14px;font-size:13px;line-height:1.5;color:#5b665f"><b style="color:#16211b">'
+    || coalesce(html_esc(f.name), '') || '</b>'
+    || coalesce(' &nbsp;&middot;&nbsp; ABN ' || html_esc(nullif(btrim(b.abn), '')), '')
+    || coalesce('<br>' || html_esc(nullif(btrim(f.address), '')), '') || '</p>';
+
+  hh := mail_card(i.farm_id,
+                  coalesce(v_owed || '. ', '') || 'Order ' || i.order_ref || '.',
+                  'Tax Invoice ' || i.invoice_no,
+                  case when i.due_cents > 0
+                       then 'Please pay <b>A' || money_text(i.due_cents) || '</b>' || coalesce(' by ' || day_text(i.due_on), '')
+                       when i.paid_cents > 0 then 'Paid in full, with thanks.' end,
+                  body);
 
   return mail_put(i.farm_id, 'invoice', i.order_id, i.id,
                   coalesce(nullif(btrim(p_to), ''), i.customer_email), i.customer_name, null,
@@ -2371,6 +2794,22 @@ end $_$;
 
 
 --
+-- Name: plain_line(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.plain_line(p text) RETURNS text
+    LANGUAGE sql IMMUTABLE
+    SET search_path TO 'public'
+    AS $$
+  select replace(
+           regexp_replace(
+             regexp_replace(p, '\[([^\]\n]+)\]\((https://[^\s()<>]+)\)', '\1: \2', 'g'),
+             '^##\s+', ''),
+           '**', '')
+$$;
+
+
+--
 -- Name: plan_backups_not_needed(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -2516,6 +2955,8 @@ declare
   v_who   text;
   it_t    text;      -- the lines, as text
   it_h    text;      -- and as a list
+  it_r    text;      -- and as rows, for the customer's email
+  body    text;      -- the customer's email, inside its card
   v_cut   boolean;
   steps   text[];
   v_when  text;
@@ -2528,6 +2969,19 @@ declare
   nid     uuid;
   p0      constant text := '<p style="margin:0 0 14px">';
   li      constant text := '<li style="margin:0 0 4px">';
+  -- The customer's email: a section's heading, a table of rows, a tinted panel.
+  h2      constant text := '<p style="margin:26px 0 10px;font-family:Georgia,''Times New Roman'',serif;'
+                        || 'font-size:20px;line-height:1.3;font-weight:bold;color:#16211b">';
+  tbl     constant text := '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+                        || 'style="width:100%;border-collapse:collapse;font-size:16px;line-height:1.5';
+  box     constant text := '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+                        || 'style="width:100%;border-collapse:collapse;margin:18px 0 0"><tr>'
+                        || '<td style="padding:12px 16px;background:#f3f6f1;border-left:4px solid #1d5c33;'
+                        || 'font-size:15px;line-height:1.5;color:#2b352f">';
+  box_end constant text := '</td></tr></table>';
+  dot     constant text := '<span style="display:inline-block;width:24px;height:24px;line-height:24px;'
+                        || 'border-radius:12px;background:#1d5c33;color:#ffffff;font-size:13px;'
+                        || 'font-weight:bold;text-align:center">';
 begin
   select * into o from v_order where id = p_order;
   if not found then
@@ -2546,8 +3000,13 @@ begin
          string_agg(li || l.qty || ' &times; ' || html_esc(l.description)
                        || coalesce(' &mdash; ' || html_esc(a.txt), '') || '</li>',
                     '' order by l.sort, l.created_at),
+         string_agg('<tr><td style="padding:10px 0;border-top:1px solid #dfe4dc"><b style="color:#16211b">'
+                       || l.qty || ' &times; ' || html_esc(l.description) || '</b>'
+                       || coalesce('<br><span style="font-size:14px;color:#5b665f">' || html_esc(a.txt)
+                                   || '</span>', '') || '</td></tr>',
+                    '' order by l.sort, l.created_at),
          coalesce(bool_or(l.for_butcher), false)
-    into it_t, it_h, v_cut
+    into it_t, it_h, it_r, v_cut
     from order_line l
     left join lateral (
       select string_agg(e.k || ': ' || e.v, ', ') as txt
@@ -2568,8 +3027,9 @@ begin
     v_when := case
         when o.deliver_on is not null then 'Delivery: ' || day_text(o.deliver_on) || '.'
         when h.delivery_on is not null or h.interstate_on is not null then
-          btrim(coalesce('Delivery: ' || day_text(h.delivery_on) || '.', '')
-             || coalesce(' Interstate deliveries: ' || day_text(h.interstate_on) || '.', ''))
+          btrim(coalesce('Delivery: from ' || day_text(h.delivery_on)
+                         || ' (the day depends on your area).', '')
+             || coalesce(' Interstate deliveries: from ' || day_text(h.interstate_on) || '.', ''))
         else 'We’ll be in touch to confirm your delivery date.' end
       || case when o.delivery_fee_cents = 0
               then ' The delivery fee depends on where you are and is confirmed on your invoice.'
@@ -2602,19 +3062,30 @@ begin
       || coalesce('Your note: ' || nullif(o.customer_note, '') || E'\n\n', '')
       || 'Questions? Reply to this email and mention ' || o.ref || '.' || E'\n\n'
       || mail_sign(o.farm_id, false);
-    hh := mail_frame(o.farm_id,
-         p0 || 'Hi ' || html_esc(v_first) || ',</p>'
-      || p0 || 'Thank you &mdash; we&rsquo;ve got your order. Your reference is <b>' || html_esc(o.ref) || '</b>.</p>'
-      || coalesce('<ul style="margin:0 0 18px;padding-left:20px">' || it_h || '</ul>', '')
-      || '<p style="margin:0 0 6px"><b>What happens next</b></p>'
-      || '<ol style="margin:0 0 18px;padding-left:20px">'
-      || (select string_agg(li || html_esc(x.s) || '</li>', '' order by x.n)
-            from unnest(steps) with ordinality as x(s, n)) || '</ol>'
-      || coalesce(p0 || '<b>Delivering to</b><br>' || replace(html_esc(addr), E'\n', '<br>') || '</p>', '')
-      || coalesce(p0 || '<b>Your note</b><br>'
-                     || replace(html_esc(nullif(o.customer_note, '')), E'\n', '<br>') || '</p>', '')
-      || p0 || 'Questions? Reply to this email and mention ' || html_esc(o.ref) || '.</p>',
-      false);
+    -- The same words as the text above, in the farm's card (mail_card):
+    -- what was ordered, what happens next as numbered steps, then where
+    -- it is going and the customer's own note, each in a panel.
+    body := coalesce(replace(h2, 'margin:26px 0 10px', 'margin:0 0 10px') || 'Your order</p>'
+                     || tbl || ';border-bottom:1px solid #dfe4dc">' || it_r || '</table>', '')
+      || case when it_r is null then replace(h2, 'margin:26px 0 10px', 'margin:0 0 10px') else h2 end
+      || 'What happens next</p>'
+      || tbl || '">'
+      || (select string_agg('<tr><td width="36" valign="top" style="width:36px;padding:6px 0">'
+                            || dot || x.n || '</span></td>'
+                            || '<td valign="top" style="padding:6px 0">' || html_esc(x.s) || '</td></tr>',
+                            '' order by x.n)
+            from unnest(steps) with ordinality as x(s, n)) || '</table>'
+      || coalesce(box || '<b style="color:#16211b">Delivering to</b><br>'
+                      || replace(html_esc(addr), E'\n', '<br>') || box_end, '')
+      || coalesce(box || '<b style="color:#16211b">Your note</b><br>'
+                      || replace(html_esc(nullif(o.customer_note, '')), E'\n', '<br>') || box_end, '')
+      || '<p style="margin:22px 0 14px">Questions? Reply to this email and mention <b>'
+      || html_esc(o.ref) || '</b>.</p>';
+    hh := mail_card(o.farm_id,
+                    'Your reference is ' || o.ref || '. Here is what happens next.',
+                    'Thank you' || coalesce(', ' || nullif(v_first, ''), ''),
+                    'We&rsquo;ve got your order. Your reference is <b>' || html_esc(o.ref) || '</b>.',
+                    body);
     mid := mail_put(o.farm_id, 'order', o.id, null,
                     coalesce(nullif(btrim(p_to), ''), o.customer_email), v_who, null,
                     'Your ' || f.name || ' order ' || o.ref, t, hh);
@@ -3158,6 +3629,27 @@ end $$;
 
 
 --
+-- Name: rich_line(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.rich_line(p text) RETURNS text
+    LANGUAGE sql IMMUTABLE
+    SET search_path TO 'public'
+    AS $$
+  select replace(
+           regexp_replace(
+             regexp_replace(
+               regexp_replace(html_esc(p),
+                 '\[([^\]\n]+)\]\((https://[^\s()<>]+)\)',
+                 '<a href="\2" style="color:#1d5c33">\1</a>', 'g'),
+               '(^|[\s(])(https://[^\s<>]*[^\s<>.,;:!?)])',
+               '\1<a href="\2" style="color:#1d5c33">\2</a>', 'g'),
+             '\*\*([^*\n]+)\*\*', '<b>\1</b>', 'g'),
+           E'\n', '<br>')
+$$;
+
+
+--
 -- Name: rls_auto_enable(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -3549,6 +4041,49 @@ end $$;
 
 
 --
+-- Name: unsubscribe(text, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.unsubscribe(p_token text, p_campaign text DEFAULT NULL::text) RETURNS jsonb
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public'
+    AS $$
+declare
+  s     subscriber;
+  v_tok uuid;
+  v_cid uuid;
+  v_sub text;
+begin
+  if lower(btrim(coalesce(p_token, ''))) = 'test' then
+    return jsonb_build_object('ok', true, 'test', true);
+  end if;
+  begin
+    v_tok := btrim(p_token)::uuid;
+  exception when others then
+    return jsonb_build_object('ok', false);
+  end;
+  begin
+    v_cid := nullif(btrim(p_campaign), '')::uuid;
+  exception when others then
+    v_cid := null;
+  end;
+
+  select * into s from subscriber where token = v_tok;
+  if not found then
+    return jsonb_build_object('ok', false);
+  end if;
+  if s.status = 'subscribed' then
+    select c.subject into v_sub from campaign c where c.id = v_cid and c.farm_id = s.farm_id;
+    update subscriber
+       set status = 'unsubscribed', status_on = now(),
+           status_note = coalesce('Unsubscribed from “' || v_sub || '”', 'Unsubscribed by the link in an email')
+     where id = s.id;
+  end if;
+  return jsonb_build_object('ok', true, 'farm', (select f.name from farm f where f.id = s.farm_id));
+end $$;
+
+
+--
 -- Name: year_letter(date, public.species_t); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -3860,6 +4395,41 @@ CREATE TABLE public.calving (
     recorded_by uuid DEFAULT auth.uid(),
     farm_id uuid NOT NULL
 );
+
+
+--
+-- Name: campaign; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.campaign (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    farm_id uuid DEFAULT public.current_farm() NOT NULL,
+    subject text NOT NULL,
+    preview text,
+    heading text,
+    lead text,
+    photo_url text,
+    body text DEFAULT ''::text NOT NULL,
+    button_label text,
+    button_url text,
+    status text DEFAULT 'draft'::text NOT NULL,
+    sent_at timestamp with time zone,
+    sent_by uuid,
+    recipients integer,
+    recorded_by uuid DEFAULT auth.uid(),
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT campaign_button_ck CHECK (((button_url IS NULL) OR (button_url ~ '^(https://|mailto:)[^\s<>"]+$'::text))),
+    CONSTRAINT campaign_photo_ck CHECK (((photo_url IS NULL) OR (photo_url ~ '^https://[^\s<>"]+$'::text))),
+    CONSTRAINT campaign_status_check CHECK ((status = ANY (ARRAY['draft'::text, 'sent'::text]))),
+    CONSTRAINT campaign_subject_ck CHECK ((btrim(subject) <> ''::text))
+);
+
+
+--
+-- Name: TABLE campaign; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.campaign IS 'An email to the mailing list: its parts as typed. Sent once by campaign_send(), which queues one row in mail per subscriber.';
 
 
 --
@@ -4193,6 +4763,7 @@ CREATE TABLE public.farm_business (
     collect_postcode text,
     collect_window text,
     collect_note text,
+    mail_logo_url text,
     CONSTRAINT farm_business_collect_postcode_check CHECK ((collect_postcode ~ '^[0-9]{4}$'::text)),
     CONSTRAINT farm_business_collect_window_check CHECK ((collect_window ~ '^[0-9]{2}:[0-9]{2}-[0-9]{2}:[0-9]{2}$'::text))
 );
@@ -4238,6 +4809,13 @@ COMMENT ON COLUMN public.farm_business.collect_window IS 'When the carrier may c
 --
 
 COMMENT ON COLUMN public.farm_business.collect_note IS 'Instructions for the driver on the collection. Blank means "Pick up from" and the name.';
+
+
+--
+-- Name: COLUMN farm_business.mail_logo_url; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.farm_business.mail_logo_url IS 'The logo at the top of an email to the mailing list: an https address. Empty, the farm''s name is written instead.';
 
 
 --
@@ -5123,6 +5701,7 @@ CREATE TABLE public.subscriber (
     source text,
     recorded_by uuid DEFAULT auth.uid(),
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    token uuid DEFAULT gen_random_uuid() NOT NULL,
     CONSTRAINT subscriber_email_ck CHECK ((email ~ '^[^@\s]+@[^@\s]+\.[^@\s]+$'::text)),
     CONSTRAINT subscriber_status_check CHECK ((status = ANY (ARRAY['subscribed'::text, 'unsubscribed'::text, 'bounced'::text])))
 );
@@ -5133,6 +5712,13 @@ CREATE TABLE public.subscriber (
 --
 
 COMMENT ON TABLE public.subscriber IS 'The mailing list, with everyone who has left it. Only status = subscribed may be written to.';
+
+
+--
+-- Name: COLUMN subscriber.token; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.subscriber.token IS 'What this person''s unsubscribe link carries. Random; says nothing about them.';
 
 
 --
@@ -5518,6 +6104,38 @@ CREATE VIEW public.v_breeding_stock WITH (security_invoker='on') AS
     species
    FROM public.animal a
   WHERE ((origin = 'reference'::public.origin_t) OR (sex = ANY (ARRAY['female'::public.sex_t, 'male'::public.sex_t])));
+
+
+--
+-- Name: v_campaign; Type: VIEW; Schema: public; Owner: -
+--
+
+CREATE VIEW public.v_campaign WITH (security_invoker='on') AS
+ SELECT c.id,
+    c.farm_id,
+    c.subject,
+    c.preview,
+    c.heading,
+    c.lead,
+    c.photo_url,
+    c.body,
+    c.button_label,
+    c.button_url,
+    c.status,
+    c.sent_at,
+    c.recipients,
+    c.created_at,
+    COALESCE(n.queued, 0) AS queued,
+    COALESCE(n.sending, 0) AS sending,
+    COALESCE(n.sent, 0) AS sent,
+    COALESCE(n.failed, 0) AS failed
+   FROM (public.campaign c
+     LEFT JOIN LATERAL ( SELECT (count(*) FILTER (WHERE (m.status = 'queued'::text)))::integer AS queued,
+            (count(*) FILTER (WHERE (m.status = 'sending'::text)))::integer AS sending,
+            (count(*) FILTER (WHERE (m.status = 'sent'::text)))::integer AS sent,
+            (count(*) FILTER (WHERE (m.status = 'failed'::text)))::integer AS failed
+           FROM public.mail m
+          WHERE (m.campaign_id = c.id)) n ON (true));
 
 
 --
@@ -6207,7 +6825,8 @@ CREATE VIEW public.v_mail WITH (security_invoker='on') AS
     m.sent_at,
     m.body_text,
     public.order_ref(fb.order_prefix, o.order_no) AS order_ref,
-    i.invoice_no
+    i.invoice_no,
+    m.campaign_id
    FROM (((public.mail m
      LEFT JOIN public.customer_order o ON ((o.id = m.order_id)))
      LEFT JOIN public.invoice i ON ((i.id = m.invoice_id)))
@@ -6882,6 +7501,14 @@ ALTER TABLE ONLY public.calving
 
 
 --
+-- Name: campaign campaign_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.campaign
+    ADD CONSTRAINT campaign_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: consignment_animal consignment_animal_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7416,6 +8043,13 @@ CREATE INDEX calving_farm_idx ON public.calving USING btree (farm_id);
 
 
 --
+-- Name: campaign_farm_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX campaign_farm_idx ON public.campaign USING btree (farm_id, created_at DESC);
+
+
+--
 -- Name: consignment_animal_farm_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -7728,6 +8362,13 @@ CREATE INDEX joining_paddock_idx ON public.joining USING btree (paddock_id);
 --
 
 CREATE INDEX joining_semen_idx ON public.joining USING btree (ai_semen_id);
+
+
+--
+-- Name: mail_campaign_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX mail_campaign_idx ON public.mail USING btree (campaign_id, status) WHERE (campaign_id IS NOT NULL);
 
 
 --
@@ -8060,6 +8701,13 @@ CREATE INDEX subscriber_farm_idx ON public.subscriber USING btree (farm_id);
 
 
 --
+-- Name: subscriber_token_uq; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX subscriber_token_uq ON public.subscriber USING btree (token);
+
+
+--
 -- Name: treatment_animal_farm_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -8314,6 +8962,13 @@ CREATE TRIGGER calving_farm BEFORE INSERT OR UPDATE ON public.calving FOR EACH R
 --
 
 CREATE TRIGGER calving_resolves AFTER INSERT ON public.calving FOR EACH ROW EXECUTE FUNCTION public.resolve_expected_calving();
+
+
+--
+-- Name: campaign campaign_changed; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER campaign_changed AFTER DELETE OR UPDATE ON public.campaign FOR EACH ROW EXECUTE FUNCTION public.log_record_change();
 
 
 --
@@ -8906,6 +9561,30 @@ ALTER TABLE ONLY public.calving
 
 
 --
+-- Name: campaign campaign_farm_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.campaign
+    ADD CONSTRAINT campaign_farm_id_fkey FOREIGN KEY (farm_id) REFERENCES public.farm(id);
+
+
+--
+-- Name: campaign campaign_recorded_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.campaign
+    ADD CONSTRAINT campaign_recorded_by_fkey FOREIGN KEY (recorded_by) REFERENCES public.farm_user(id);
+
+
+--
+-- Name: campaign campaign_sent_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.campaign
+    ADD CONSTRAINT campaign_sent_by_fkey FOREIGN KEY (sent_by) REFERENCES public.farm_user(id);
+
+
+--
 -- Name: consignment_animal consignment_animal_animal_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -9410,6 +10089,14 @@ ALTER TABLE ONLY public.mail
 
 
 --
+-- Name: mail mail_campaign_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mail
+    ADD CONSTRAINT mail_campaign_id_fkey FOREIGN KEY (campaign_id) REFERENCES public.campaign(id) ON DELETE SET NULL;
+
+
+--
 -- Name: mail mail_farm_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -9431,6 +10118,14 @@ ALTER TABLE ONLY public.mail
 
 ALTER TABLE ONLY public.mail
     ADD CONSTRAINT mail_order_id_fkey FOREIGN KEY (order_id) REFERENCES public.customer_order(id) ON DELETE SET NULL;
+
+
+--
+-- Name: mail mail_subscriber_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mail
+    ADD CONSTRAINT mail_subscriber_id_fkey FOREIGN KEY (subscriber_id) REFERENCES public.subscriber(id) ON DELETE SET NULL;
 
 
 --
@@ -10115,6 +10810,40 @@ CREATE POLICY calving_read ON public.calving FOR SELECT TO authenticated USING (
 --
 
 CREATE POLICY calving_update ON public.calving FOR UPDATE TO authenticated USING (((farm_id = ( SELECT public.current_farm() AS current_farm)) AND ( SELECT public.can_write() AS can_write))) WITH CHECK (((farm_id = ( SELECT public.current_farm() AS current_farm)) AND ( SELECT public.can_write() AS can_write)));
+
+
+--
+-- Name: campaign; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.campaign ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: campaign campaign_delete; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY campaign_delete ON public.campaign FOR DELETE TO authenticated USING (((farm_id = ( SELECT public.current_farm() AS current_farm)) AND ( SELECT public.can_write() AS can_write) AND (status = 'draft'::text)));
+
+
+--
+-- Name: campaign campaign_insert; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY campaign_insert ON public.campaign FOR INSERT TO authenticated WITH CHECK (((farm_id = ( SELECT public.current_farm() AS current_farm)) AND ( SELECT public.can_write() AS can_write) AND (status = 'draft'::text)));
+
+
+--
+-- Name: campaign campaign_read; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY campaign_read ON public.campaign FOR SELECT TO authenticated USING (((farm_id = ( SELECT public.current_farm() AS current_farm)) AND ( SELECT public.can_read() AS can_read)));
+
+
+--
+-- Name: campaign campaign_update; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY campaign_update ON public.campaign FOR UPDATE TO authenticated USING (((farm_id = ( SELECT public.current_farm() AS current_farm)) AND ( SELECT public.can_write() AS can_write) AND (status = 'draft'::text))) WITH CHECK (((farm_id = ( SELECT public.current_farm() AS current_farm)) AND ( SELECT public.can_write() AS can_write) AND (status = 'draft'::text)));
 
 
 --
@@ -11543,5 +12272,5 @@ CREATE POLICY weight_event_update ON public.weight_event FOR UPDATE TO authentic
 -- PostgreSQL database dump complete
 --
 
-\unrestrict 2rLtf0WTyxwZWDEYccvogN5Tuvi8xhQGLC40aopK84EVNLDXwFtdxmTVFmJPbTl
+\unrestrict GEyKprLfHymmiVILh25gQpImzsCZqtJaHjHSSYXnpgOTKTw2gcifUlCstwjja4y
 
