@@ -627,8 +627,29 @@ async function editOrder(id, preset){
   d.addEventListener("click", safe(onOrderClick));
 }
 
+// Where a delivery goes (migration 87; v_order and butcher_sheet() hold the
+// same rule, and theirs is the one that counts): the address typed on the
+// order; with none typed, the customer's delivery address if they have
+// one; failing that, their own.
+const addrOf = (x, p = "") => [x[p + "street"], [x[p + "suburb"], x[p + "state"], x[p + "postcode"]].filter(Boolean).join(" ")].filter(Boolean).join(", ");
+const hasDel = c => !!(c && c.delivery_street);
+const flat = t => (t || "").replace(/\s+/g, "").toLowerCase();
+// Which of the three an order is using. A blank order has nowhere to say
+// "their own, not their delivery address", so that choice is their own
+// address copied onto the order (as an order from the website has it,
+// when they typed where they live); and "another" with nothing typed yet
+// is only remembered while the order is open (ED.shipOther).
+const shipPick = (o, c) => ED?.shipOther ? "other"
+  : !o.ship_street ? (hasDel(c) ? "delivery" : "own")
+  : flat(addrOf(o, "ship_")) === flat(addrOf(c)) ? "own" : "other";
+const shipFall = c => hasDel(c)
+  ? { name: c.delivery_name || c.name, phone: c.delivery_phone || c.phone, street: c.delivery_street, suburb: c.delivery_suburb, state: c.delivery_state, postcode: c.delivery_postcode }
+  : { name: c.name, phone: c.phone, street: c.street, suburb: c.suburb, state: c.state, postcode: c.postcode };
+const shipPc = (o, c) => o.ship_street ? o.ship_postcode : shipFall(c || {}).postcode;
+
 const custCard = c => c ? `${esc(c.name)}${c.company ? " · " + esc(c.company) : ""}<br>${esc([c.email, c.phone, c.alt_phone].filter(Boolean).join(" · ") || "no contact details")}
-  <br>${esc([c.street, c.suburb, c.state, c.postcode].filter(Boolean).join(", ") || "no address")}` : `<span class="flag">Choose or add the customer</span>`;
+  <br>${esc([c.street, c.suburb, c.state, c.postcode].filter(Boolean).join(", ") || "no address")}
+  ${hasDel(c) ? `<br>Delivers to: ${esc([c.delivery_name, addrOf(c, "delivery_"), c.delivery_phone].filter(Boolean).join(" · "))}` : ""}` : `<span class="flag">Choose or add the customer</span>`;
 
 // place_order never rewrites a customer it already knows (72): what was
 // typed on the website this time stays on the order. Show the difference
@@ -637,10 +658,12 @@ function typedBlock(o, c){
   if(o.source !== "web" || !c) return "";
   const typed = [o.ship_name, o.ship_phone, [o.ship_street, o.ship_suburb, o.ship_state, o.ship_postcode].filter(Boolean).join(", ")];
   const onFile = [c.name, c.phone, [c.street, c.suburb, c.state, c.postcode].filter(Boolean).join(", ")];
-  const differs = typed.some((t, i) => t && t.replace(/\s+/g, "").toLowerCase() !== (onFile[i] || "").replace(/\s+/g, "").toLowerCase());
+  // The delivery address they are known by (87) is on file too: typed again, it is no difference.
+  const delAt = hasDel(c) ? [c.delivery_street, c.delivery_suburb, c.delivery_state, c.delivery_postcode].filter(Boolean).join(", ") : "";
+  const differs = typed.some((t, i) => t && flat(t) !== flat(onFile[i]) && !(i === 2 && delAt && flat(t) === flat(delAt)));
   if(!differs) return "";
   return `<div class="gap" style="margin-top:12px"><b>Typed on the website this time:</b> ${esc(typed.filter(Boolean).join(" · "))}
-    <br>On file for this email: ${esc(onFile.filter(Boolean).join(" · "))}
+    <br>On file for this email: ${esc(onFile.filter(Boolean).join(" · "))}${delAt ? ` · delivers to ${esc(delAt)}` : ""}
     ${CAN_WRITE ? `<br><button type="button" class="ghost small" data-act="usetyped" style="margin-top:6px">Update the customer to what was typed</button>
       <button type="button" class="ghost small" data-act="droptyped" style="margin-top:6px">Keep what's on file</button>` : ""}</div>`;
 }
@@ -679,18 +702,23 @@ function paintOrder(){
 
 function paintShip(){
   const { o, d } = ED, box = d.querySelector("#shipbox");
-  if(o.fulfilment !== "delivery"){ box.innerHTML = ""; return; }
+  if(o.fulfilment !== "delivery"){
+    box.innerHTML = `<p class="lede" style="margin:14px 0 0">A pick-up, so it has no delivery address. To send it by carrier, choose Delivery under “How”.</p>`; return; }
   const c = S.customers.find(x => x.id === o.customer_id) || {};
-  const pc = o.ship_street ? o.ship_postcode : c.postcode;
   box.innerHTML = `<h3>Delivery</h3><div class="grid">
-    <label>Deliver to (name)<input data-o="ship_name" value="${esc(o.ship_name || "")}" placeholder="${esc(c.name || "the customer")}"></label>
-    <label>Phone to receive<input data-o="ship_phone" value="${esc(o.ship_phone || "")}" placeholder="${esc(c.phone || "")}"></label>
+    <label class="wide">Deliver to<select id="shipsel">
+      ${hasDel(c) ? `<option value="delivery">Their delivery address — ${esc(addrOf(c, "delivery_"))}</option>` : ""}
+      <option value="own" ${hasDel(c) && !c.street ? "disabled" : ""}>Their own address — ${esc(addrOf(c) || "none on file")}</option>
+      <option value="other">Another address, for this order only</option></select></label>
+    ${c.id && !hasDel(c) ? `<div class="wide" style="font-size:13px;color:var(--ink2);margin-top:-6px">No delivery address is kept for ${esc(c.name)}. To keep one, press Edit beside the customer above; it will then be offered here.</div>` : ""}
+    <label>Deliver to (name)<input data-o="ship_name" value="${esc(o.ship_name || "")}"></label>
+    <label>Phone to receive<input data-o="ship_phone" value="${esc(o.ship_phone || "")}"></label>
     <label>Alternate phone<input data-o="ship_alt_phone" value="${esc(o.ship_alt_phone || "")}" placeholder="${esc(c.alt_phone || "")}"></label>
     <label>Type<select data-o="ship_type">${["Residential", "Business"].map(t => `<option ${o.ship_type === t ? "selected" : ""}>${t}</option>`).join("")}</select></label>
-    <label class="wide">Street — leave blank to use the customer's own address<input data-o="ship_street" value="${esc(o.ship_street || "")}" placeholder="${esc(c.street || "")}"></label>
-    <label>Suburb<input data-o="ship_suburb" value="${esc(o.ship_suburb || "")}" placeholder="${esc(c.suburb || "")}"></label>
-    <label>State<input data-o="ship_state" value="${esc(o.ship_state || "")}" placeholder="${esc(c.state || "")}"></label>
-    <label>Postcode<input data-o="ship_postcode" value="${esc(o.ship_postcode || "")}" placeholder="${esc(c.postcode || "")}" inputmode="numeric"></label>
+    <label class="wide"><span id="shipstreetlab">Street</span><input data-o="ship_street" value="${esc(o.ship_street || "")}"></label>
+    <label>Suburb<input data-o="ship_suburb" value="${esc(o.ship_suburb || "")}"></label>
+    <label>State<input data-o="ship_state" value="${esc(o.ship_state || "")}"></label>
+    <label>Postcode<input data-o="ship_postcode" value="${esc(o.ship_postcode || "")}" inputmode="numeric"></label>
     <label>Deliver on<input type="date" data-o="deliver_on" value="${esc(o.deliver_on || "")}"></label>
     <label>Delivery fee, ex GST<input data-o="delivery_fee_cents" data-money value="${(o.delivery_fee_cents / 100).toFixed(2)}" inputmode="decimal"></label>
     <div class="wide" id="zonehint" style="font-size:13px;color:var(--ink2)"></div>
@@ -698,7 +726,22 @@ function paintShip(){
     <label>Our delivery ID<input data-o="carrier_ref" value="${esc(o.carrier_ref || "")}" placeholder="order number"></label>
     <label>Detrack number<input data-o="carrier_no" value="${esc(o.carrier_no || "")}" placeholder="DET…"></label>
     <label class="wide">Tracking link<input data-o="tracking_url" value="${esc(o.tracking_url || "")}"></label></div>`;
-  zoneHint(pc);
+  syncShip();
+  zoneHint(shipPc(o, c));
+}
+// Which address is chosen, and what each blank field falls back on. Set here
+// and not in the HTML so that typing can call it without losing its place.
+// A street typed on the order makes the whole address the order's (a blank
+// suburb is then a blank suburb), and the customer the one who receives it.
+function syncShip(){
+  const { o, d } = ED, box = d.querySelector("#shipbox"), sel = box.querySelector("#shipsel"); if(!sel) return;
+  const c = S.customers.find(x => x.id === o.customer_id) || {}, pick = shipPick(o, c);
+  const typed = pick === "other" || !!o.ship_street, fall = shipFall(c), ph = typed ? {} : fall, who = typed ? c : fall;
+  const put = (k, v) => { const i = box.querySelector(`[data-o="${k}"]`); if(i) i.placeholder = v || ""; };
+  sel.value = pick;
+  put("ship_name", who.name || "the customer"); put("ship_phone", who.phone);
+  put("ship_street", ph.street); put("ship_suburb", ph.suburb); put("ship_state", ph.state); put("ship_postcode", ph.postcode);
+  box.querySelector("#shipstreetlab").textContent = typed ? "Street" : "Street — blank uses the address chosen above";
 }
 async function zoneHint(pc){
   const el = ED?.d.querySelector("#zonehint"); if(!el) return;
@@ -787,7 +830,12 @@ function onOrderInput(e){
   if(t.id === "custq"){ custHits(t.value); return; }
   if(t.dataset.o){
     ED.o[t.dataset.o] = t.dataset.money !== undefined ? cents(t.value) : (t.value === "" ? null : t.value);
-    if(t.dataset.o === "ship_postcode" || t.dataset.o === "deliver_on") zoneHint(ED.o.ship_street ? ED.o.ship_postcode : (S.customers.find(x => x.id === ED.o.customer_id) || {}).postcode);
+    const c = S.customers.find(x => x.id === ED.o.customer_id) || {};
+    if(["ship_street", "ship_suburb", "ship_state", "ship_postcode"].includes(t.dataset.o)){
+      // Typing a street is choosing "another address"; rubbing it out is going back.
+      syncShip();
+    }
+    if(["ship_street", "ship_postcode", "deliver_on"].includes(t.dataset.o)) zoneHint(shipPc(ED.o, c));
     paintTotals(); return;
   }
   if(t.dataset.q !== undefined){ const l = ED.lines[+t.dataset.l]; l.answers = { ...answersOf(l), [t.dataset.q]: t.value }; return; }
@@ -803,6 +851,17 @@ function onOrderInput(e){
 async function onOrderChange(e){
   const t = e.target;
   if(t.dataset.o === "fulfilment"){ paintShip(); paintTotals(); }
+  if(t.id === "shipsel"){
+    // Their delivery address is a blank order; so is their own, for someone
+    // with no delivery address. Their own for someone who has one is copied on.
+    const o = ED.o, c = S.customers.find(x => x.id === o.customer_id) || {}, was = shipPick(o, c);
+    const clear = () => Object.assign(o, { ship_street: null, ship_suburb: null, ship_state: null, ship_postcode: null });
+    ED.shipOther = t.value === "other";
+    if(t.value === "delivery" || t.value === "own" || was !== "other") clear();
+    if(t.value === "own" && hasDel(c)) Object.assign(o, { ship_street: c.street, ship_suburb: c.suburb || null, ship_state: c.state || null, ship_postcode: c.postcode || null });
+    paintShip();
+    if(t.value === "other") ED.d.querySelector('[data-o="ship_street"]')?.focus();
+  }
   if(t.dataset.l !== undefined && t.dataset.f === "product_option_id"){
     const l = ED.lines[+t.dataset.l], x = S.options.find(o => o.id === t.value), p = x && S.products.find(pp => pp.id === x.product_id);
     l.product_option_id = t.value || null;
@@ -823,8 +882,8 @@ async function onOrderClick(e){
   const el = e.target.closest("[data-act]"); if(!el) return;
   const a = el.dataset, { o, lines, d } = ED;
   if(a.act === "close") { d.close(); render(); }
-  if(a.act === "pickcust"){ o.customer_id = a.id; paintOrder(); }
-  if(a.act === "newcust") editCustomer(null, id => { o.customer_id = id; paintOrder(); }, { name: d.querySelector("#custq").value.trim() });
+  if(a.act === "pickcust"){ o.customer_id = a.id; ED.shipOther = false; paintOrder(); }
+  if(a.act === "newcust") editCustomer(null, id => { o.customer_id = id; ED.shipOther = false; paintOrder(); }, { name: d.querySelector("#custq").value.trim() });
   if(a.act === "editcust") editCustomer(o.customer_id, () => paintOrder());
   if(a.act === "usetyped"){
     const v = { name: o.ship_name, phone: o.ship_phone, street: o.ship_street, suburb: o.ship_suburb, state: o.ship_state, postcode: o.ship_postcode };
@@ -894,6 +953,8 @@ async function saveOrder(){
   if(!o.customer_id){ alert("Choose the customer first."); return false; }
   const real = lines.filter(l => (l.description || "").trim());
   if(!real.length){ alert("Add at least one line."); return false; }
+  if(o.fulfilment === "delivery" && ED.shipOther && !o.ship_street){
+    alert("Type the street of the other address, or choose one of the customer's addresses under “Deliver to”."); return false; }
   if(o.fulfilment !== "delivery") o.delivery_fee_cents = 0;
   const id = await q(db.rpc("save_order", { p: { ...pick(o, ORDER_F), lines: real.map(l => ({ ...pick(l, LINE_F), answers: answersOf(l) })) } }));
   o.id = id;
@@ -903,7 +964,12 @@ async function saveOrder(){
 
 // ── customers ───────────────────────────────────────────────────
 const CUST_SPEC = [["name", "Name"], ["company", "Company"], ["email", "Email", "text", 'type="email"'], ["phone", "Phone"], ["alt_phone", "Other phone"],
-  ["street", "Street"], ["suburb", "Suburb"], ["state", "State"], ["postcode", "Postcode"], ["country", "Country"], ["abn", "ABN"], ["note", "Note", "area", 2]];
+  ["street", "Street"], ["suburb", "Suburb"], ["state", "State"], ["postcode", "Postcode"], ["country", "Country"], ["abn", "ABN"],
+  // Where their deliveries go, when not to the address above (migration 87). It is the street that makes it an address.
+  ["h_delivery", "Delivery address — only if their deliveries go somewhere else", "head"],
+  ["delivery_name", "Deliver to (name)", "text", 'placeholder="the customer"'], ["delivery_phone", "Phone to receive", "text", 'placeholder="the customer’s phone"'],
+  ["delivery_street", "Street"], ["delivery_suburb", "Suburb"], ["delivery_state", "State"], ["delivery_postcode", "Postcode", "text", 'inputmode="numeric"'],
+  ["note", "Note", "area", 2]];
 async function editCustomer(id, after, preset){
   const c = id ? S.customers.find(x => x.id === id) : { country: "Australia", ...preset };
   const theirs = id ? S.orders.filter(o => o.customer_id === id) : [], before = id ? pastOf(id) : [];
@@ -925,6 +991,8 @@ async function editCustomer(id, after, preset){
     if(a.act === "save"){
       const v = formRead(CUST_SPEC, d.querySelector("form"));
       if(!v.name){ alert("A customer needs a name."); return; }
+      if(!v.delivery_street && ["delivery_name", "delivery_phone", "delivery_suburb", "delivery_state", "delivery_postcode"].some(k => v[k])){
+        alert("A delivery address needs its street. Add the street, or clear the rest of the delivery address."); return; }
       const row = id ? (await q(db.from("customer").update(v).eq("id", id).select("id")))[0]
                      : (await q(db.from("customer").insert(v).select("id")))[0];
       await reload("customers", "orders"); d.close();
@@ -1000,7 +1068,7 @@ function importCustomers(){
 
 function viewCustomers(){
   const term = S.cq.trim().toLowerCase();
-  const rows = S.customers.filter(c => !term || [c.name, c.company, c.email, c.phone, c.suburb, c.postcode].join(" ").toLowerCase().includes(term));
+  const rows = S.customers.filter(c => !term || [c.name, c.company, c.email, c.phone, c.suburb, c.postcode, c.delivery_suburb, c.delivery_postcode].join(" ").toLowerCase().includes(term));
   // Orders from before, per customer: how many, and the latest (S.past is newest first).
   const earlier = new Map();
   S.past.forEach(p => { if(!p.customer_id) return; const e = earlier.get(p.customer_id) || { n: 0, last: p.placed_at }; e.n++; earlier.set(p.customer_id, e); });
@@ -1008,7 +1076,7 @@ function viewCustomers(){
       ${CAN_WRITE ? `<button data-act="newcust">+ New customer</button><button class="ghost" data-act="importcust">Import…</button>` : ""}<button class="ghost" data-act="print">Print list</button></div>` +
     (rows.length ? `<table><thead><tr><th>Name</th><th>Email</th><th>Phone</th><th>Where</th><th class="num">Orders</th><th>Last</th><th class="num">Spent</th><th class="num">Owing</th></tr></thead><tbody>` +
       rows.map(c => `<tr class="open-row" data-act="cust" data-id="${c.id}"><td>${esc(c.name)}${c.company ? `<br><small>${esc(c.company)}</small>` : ""}</td>
-        <td>${esc(c.email || "")}</td><td class="m">${esc(c.phone || "")}</td><td>${esc([c.suburb, c.state, c.postcode].filter(Boolean).join(" "))}</td>
+        <td>${esc(c.email || "")}</td><td class="m">${esc(c.phone || "")}</td><td>${esc([c.suburb, c.state, c.postcode].filter(Boolean).join(" "))}${hasDel(c) ? `<br><small>delivers to ${esc([c.delivery_suburb, c.delivery_state, c.delivery_postcode].filter(Boolean).join(" ") || c.delivery_street)}</small>` : ""}</td>
         <td class="num">${c.orders}${earlier.has(c.id) ? `<br><small>+ ${earlier.get(c.id).n} earlier</small>` : ""}</td>
         <td class="m">${c.last_order_on ? fmt(c.last_order_on) : earlier.has(c.id) ? fmtAt(earlier.get(c.id).last) : "—"}</td><td class="num">${money(c.total_cents)}</td>
         <td class="num ${c.due_cents > 0 ? "flag" : ""}">${c.due_cents ? money(c.due_cents) : "—"}</td></tr>`).join("") +

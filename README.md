@@ -308,6 +308,19 @@ customer who moves, or a price that changes, must not rewrite an invoice
 already sent. Numbers are handed out per farm by trigger, starting from
 `farm_business.first_invoice_no`; a void invoice keeps its number.
 
+**A delivery goes to the first address it finds.** What is typed on the
+order; with nothing typed, the customer's delivery address
+(`customer.delivery_*`, the second section of a customer in **Sales**)
+if they have one; failing that, the customer's own. Who receives it and
+their phone follow the address. So a customer whose boxes always go to
+work is told so once, and an order for them says nothing. In **Sales**
+an order for delivery shows which of the three it is using and lets it
+be changed; "their own address", for someone who has a delivery
+address, is that address copied onto the order. The rule lives in
+`v_order` and again in `butcher_sheet()` for the labels: change one,
+change the other. An invoice is billed to the customer's own address
+and shipped to wherever the order was going when it was raised.
+
 **A harvest is what orders are placed against.** One kill: its dates,
 its butcher, what it should yield. *Open* shows its dates on the website
 and takes web orders; *planned* shows the month. The butcher sees a
@@ -616,7 +629,7 @@ Every table but `heartbeat`, `user_pref` and `farm_user` carries
 | `v_farm_public` | Farm names and marks by hostname, for the login screen. Readable by anon, by design |
 | `v_order` | An order with its sums: goods, GST, total, paid, owing, kilos, cartons, who it goes to |
 | `v_harvest` | A harvest with what is sold out of it, what is left, and what it cost |
-| `v_customer` | Customers with order count, last order, spent and owing |
+| `v_customer` | Customers with order count, last order, spent and owing, and their delivery address |
 | `v_invoice` | An invoice with subtotal, shipping, GST, paid, due, and the BAS split |
 | `v_delivery_postcode` | One row per postcode: the carrier's zone and the days they run |
 | `v_harvest_balance` | What each harvest has to sell, what is sold and what is left, in boxes. Not on `v_harvest`: a later migration cannot add a column to a view an earlier one builds |
@@ -750,6 +763,7 @@ rebuild, so anything depending on imported records has to be a seed.
 | 84 | Delivery dates in the order email are "from" dates, as on the website: the carrier delivers from the harvest's delivery day on, by its run for each area. `queue_order_mail()` replaced whole with those two lines changed; an order with a delivery day of its own still says that day |
 | 85 | The order confirmation in the farm's own look: `mail_card()` is the frame the mailing-list email has (logo, heading, the words, a dark footer with the farm's name, phone, email and website; no street address and no unsubscribe link). `queue_order_mail()` replaced whole to put the customer's email in it, with the order as rows, what happens next as numbered steps, and "Delivering to" and "Your note" as panels. The words and the text part are unchanged; the notice to the farm keeps the plain frame |
 | 86 | The invoice email in the same look. `mail_invoice()` replaced whole to put its HTML in `mail_card()`: "Tax Invoice 12" as the heading with what to pay and by when under it, then the message typed in Sales, the date, due date and order, who it is to, the lines, the totals and the payment details as a panel. The farm's street address and ABN are the last lines of the invoice itself, because the card's footer has neither. The subject and the text part are unchanged |
+| 87 | A customer's delivery address: `customer.delivery_name`, `_phone`, `_street`, `_suburb`, `_state`, `_postcode`, for someone whose deliveries go somewhere other than their own address. A delivery goes to what is typed on the order, else to the customer's delivery address, else to their own; a pick-up and an order from the website are as they were. `v_order` (same columns) and `butcher_sheet()` replaced whole to follow that rule, and `v_customer` gains the new columns at the end. Nothing changes for a customer who has none |
 
 ### Seeds
 
