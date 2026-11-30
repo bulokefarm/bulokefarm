@@ -296,7 +296,7 @@ const ZONES = new Map();
 async function zones(pcs){
   const need = [...new Set(pcs.filter(p => p && !ZONES.has(p)))];
   if(!need.length) return;
-  const rows = await q(db.from("v_delivery_postcode").select("postcode,zone,region,mon,tue,wed,thu,fri,sat").in("postcode", need));
+  const rows = await q(db.from("v_delivery_postcode").select("postcode,zone,region,mon,tue,wed,thu,fri,sat,note").in("postcode", need));
   need.forEach(p => ZONES.set(p, null)); rows.forEach(r => ZONES.set(r.postcode, r));
 }
 const DAYK = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
@@ -840,6 +840,7 @@ async function zoneHint(pc){
   feeHint();
   el2.innerHTML = !z ? `<span class="flag">${esc(pc)} is not on the carrier's schedule, so there is no expected day: set “Deliver on” once it is arranged.</span>`
     : `${esc(pc)} is <b>${esc(z.zone)}</b> — delivered ${esc(zoneDays(z))}.` +
+      (z.note ? ` <span class="flag">The carrier notes: ${esc(z.note)}.</span>` : "") +
       (exp ? ` Expected <b>${fmtDay(exp)}</b>${o.deliver_on ? (o.deliver_on === exp ? "" : `; this order says ${fmtDay(o.deliver_on)}`)
                                                              : `: with “Deliver on” left blank, that is the day on the manifest and in the customer's confirmation`}.`
            : !h ? " Not on a harvest yet, so there is no expected day."
@@ -1824,7 +1825,7 @@ const SCHED = { rows: null, q: "", zone: "", region: "", day: "" };
 async function loadSchedule(){
   const all = [];
   for(let from = 0; ; from += 1000){
-    const part = await q(db.from("delivery_zone").select("carrier,region,postcode,suburb,zone,mon,tue,wed,thu,fri,sat")
+    const part = await q(db.from("delivery_zone").select("carrier,region,postcode,suburb,zone,mon,tue,wed,thu,fri,sat,note")
                            .order("postcode").order("suburb").order("id").range(from, from + 999));
     all.push(...part);
     if(part.length < 1000) break;
@@ -1866,10 +1867,10 @@ async function viewSchedule(){
   const paint = () => {
     const term = SCHED.q.trim().toLowerCase();
     const rows = all.filter(r => (!SCHED.zone || r.zone === SCHED.zone) && (!SCHED.region || r.region === SCHED.region) && (!SCHED.day || r[SCHED.day]) &&
-      (!term || (r.suburb + " " + r.postcode + " " + r.zone).toLowerCase().includes(term)));
+      (!term || (r.suburb + " " + r.postcode + " " + r.zone + " " + (r.note || "")).toLowerCase().includes(term)));
     $("#ztab").innerHTML = `<thead><tr><th>Postcode</th><th>Suburb</th><th>Zone</th><th>Schedule</th>${days.map(d => `<th style="text-align:center">${d[0].toUpperCase() + d.slice(1)}</th>`).join("")}
         <th>${h ? "First run · " + esc(h.code) : "First run"}</th></tr></thead><tbody>` +
-      (rows.length ? rows.slice(0, SCHED_MAX).map(r => `<tr><td class="m">${esc(r.postcode)}</td><td>${esc(r.suburb)}</td><td>${esc(r.zone)}</td><td>${esc(r.region)}</td>
+      (rows.length ? rows.slice(0, SCHED_MAX).map(r => `<tr><td class="m">${esc(r.postcode)}</td><td>${esc(r.suburb)}</td><td>${esc(r.zone)}${r.note ? `<br><small class="flag">${esc(r.note)}</small>` : ""}</td><td>${esc(r.region)}</td>
         ${days.map(d => `<td style="text-align:center">${r[d] ? "✓" : ""}</td>`).join("")}<td class="m">${h ? fmtDay(firstRun(r, h)) : "—"}</td></tr>`).join("")
         : `<tr><td colspan="${5 + days.length}" class="none">Nothing on the schedule matches that. The carrier does not go there, or it is spelt differently.</td></tr>`) +
       `</tbody><tfoot><tr><td colspan="${5 + days.length}">${rows.length > SCHED_MAX ? `The first ${SCHED_MAX} of ${rows.length.toLocaleString("en-AU")} — narrow the search to see the rest` : `${rows.length.toLocaleString("en-AU")} suburb${rows.length === 1 ? "" : "s"}`}</td></tr></tfoot>`;
@@ -1991,7 +1992,7 @@ async function viewDelivery(){
         return `<tr><td class="m"><a href="#" data-act="order" data-id="${o.id}">${esc(o.carrier_ref || pad4(o.order_no))}</a></td>
         <td>${esc(o.to_name)}<br><small>${esc(o.to_phone || "")}</small></td>
         <td>${esc(o.to_street || "")}<br><small>${esc([o.to_suburb, o.to_state, o.to_postcode].filter(Boolean).join(" "))}</small>${p.length ? `<br><small class="flag">${esc(p.join(" · "))}</small>` : ""}</td>
-        <td>${z ? esc(z.zone) + `<br><small>${esc(zoneDays(z))}</small>` : "—"}</td>
+        <td>${z ? esc(z.zone) + `<br><small>${esc(zoneDays(z))}</small>` + (z.note ? `<br><small class="flag">${esc(z.note)}</small>` : "") : "—"}</td>
         <td><input type="date" data-id="${o.id}" data-f="deliver_on" value="${esc(o.deliver_on || "")}" ${CAN_WRITE ? "" : "disabled"} style="width:150px">${!o.deliver_on && o.expected_on ? `<small style="display:block;margin-top:3px">expected ${esc(fmtDay(o.expected_on))}</small>` : ""}</td>
         <td class="num"><input class="n" data-id="${o.id}" data-f="delivery_fee_cents" value="${(o.delivery_fee_cents / 100).toFixed(2)}" inputmode="decimal" ${CAN_WRITE ? "" : "disabled"} style="width:90px">${
           est ? `<small style="display:block;margin-top:3px" title="${esc(feeText(est))}">${o.delivery_fee_cents === est.cents ? "as estimated" : "price " + money(est.cents)}${o.ship_type === "Business" ? " · business" : ""}</small>` : ""}</td>
@@ -2278,7 +2279,7 @@ $("#out").addEventListener("input", safe(async e => {
   const pc = e.target.value.trim(), out = $("#pcr");
   if(!/^\d{4}$/.test(pc)){ out.textContent = ""; return; }
   await zones([pc]); const z = ZONES.get(pc);
-  out.innerHTML = z ? `<b>${esc(z.zone)}</b> · ${esc(zoneDays(z))}` : `<span class="flag">Not on the schedule</span>`;
+  out.innerHTML = z ? `<b>${esc(z.zone)}</b> · ${esc(zoneDays(z))}${z.note ? ` · <span class="flag">${esc(z.note)}</span>` : ""}` : `<span class="flag">Not on the schedule</span>`;
 }));
 
 // ── farm, sign-in, start ────────────────────────────────────────

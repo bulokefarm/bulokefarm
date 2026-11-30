@@ -1,36 +1,40 @@
 #!/usr/bin/env python3
 """Blackbird Logistics' delivery schedule (xlsx) -> delivery_zone rows.
 
-    python migrate_blackbird_schedule.py "Blackbird Delivery Schedule 2024.xlsx" buloke \
+    python migrate_blackbird_schedule.py "Blackbird Delivery Schedule 2026.xlsx" buloke \
         > supabase/seed/buloke/61_delivery_zones.sql
 
-Two sheets, two layouts:
+One sheet a schedule, and the sheet's name is the region: "VIC" and
+"National" (a place on the National one is an interstate delivery). The
+third row is the headings and the columns are found by them, because
+the carrier moves them about: the 2024 file had two working columns in
+front of National's postcodes and the 2026 file has none.
 
-    VIC       Post Code | Suburb | Zone ID | Mon..Sat
-    National  (two working columns) | Postcode | Suburb | Zone ID | Mon..Fri
+    Post Code / Suburb Postcode | Suburb | Zone ID | Mon .. Fri (Sat)
 
-A day is ticked with a Webdings 'a'; anything non-empty counts. Rows are
-keyed on (carrier, postcode, suburb) — the sheet repeats a few suburbs in
-different capitals, and the second is dropped rather than doubled.
+A day is ticked with a Webdings 'a'; anything non-empty counts. Any
+other column with something in it is the carrier's note on that suburb
+("2 day lead time") and is kept as delivery_zone.note (migration 93).
+Rows are keyed on (carrier, postcode, suburb) — the sheet repeats a few
+suburbs in different capitals, and the second is dropped rather than
+doubled.
 
 Re-running replaces the carrier's schedule for the farm: when Blackbird
-issue a new one, run this again and run the file again.
+issue a new one, run this again and run the file again. An order's
+expected delivery day is worked out from these rows (migration 88), so
+it moves with them.
 """
 import sys
 
 import openpyxl
 
 CARRIER = "Blackbird Logistics"
-LAYOUT = {
-    # sheet: (postcode col, suburb col, zone col, first day col, days)
-    "VIC":      (0, 1, 2, 3, 6),
-    "National": (2, 3, 4, 5, 5),
-}
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat"]
+HEAD_ROW = 3
 
 
 def q(s):
-    return "'" + str(s).replace("'", "''") + "'"
+    return "null" if s is None else "'" + str(s).replace("'", "''") + "'"
 
 
 def title(s):
@@ -39,12 +43,27 @@ def title(s):
     return s.title() if s.isupper() else s
 
 
+def columns(ws):
+    """Where the postcode, the suburb, the zone, each day and anything else are, by the headings."""
+    head = [("" if v is None else str(v).strip().lower())
+            for v in next(ws.iter_rows(min_row=HEAD_ROW, max_row=HEAD_ROW, values_only=True))]
+    pc = next(i for i, h in enumerate(head) if "post" in h)
+    sub = next(i for i, h in enumerate(head) if h.startswith("suburb") and i != pc)
+    zone = next(i for i, h in enumerate(head) if "zone" in h)
+    days = {d: head.index(d) for d in DAYS if d in head}
+    if not days:
+        raise SystemExit(f"{ws.title}: no day columns found in row {HEAD_ROW}: {head}")
+    other = [i for i in range(len(head)) if i not in (pc, sub, zone) and i not in days.values()]
+    return pc, sub, zone, days, other
+
+
 def main():
     path, farm = sys.argv[1], sys.argv[-1]
     wb = openpyxl.load_workbook(path, data_only=True)
     rows, seen, skipped = [], set(), 0
-    for sheet, (pc, sub, zone, d0, nd) in LAYOUT.items():
-        for r in wb[sheet].iter_rows(min_row=4, values_only=True):
+    for ws in wb.worksheets:
+        pc, sub, zone, days, other = columns(ws)
+        for r in ws.iter_rows(min_row=HEAD_ROW + 1, values_only=True):
             if r[pc] is None or r[sub] is None or r[zone] is None:
                 continue
             postcode = str(r[pc]).strip().split(".")[0].zfill(4)
@@ -56,9 +75,10 @@ def main():
                 skipped += 1
                 continue
             seen.add(key)
-            ticks = [bool(r[d0 + i]) and str(r[d0 + i]).strip() != "" for i in range(nd)]
-            ticks += [False] * (6 - nd)
-            rows.append((sheet, postcode, suburb, title(r[zone]), ticks))
+            ticks = [d in days and bool(r[days[d]]) and str(r[days[d]]).strip() != "" for d in DAYS]
+            note = "; ".join(str(r[i]).strip() for i in other
+                             if i < len(r) and r[i] is not None and str(r[i]).strip()) or None
+            rows.append((ws.title.strip(), postcode, suburb, title(r[zone]), ticks, note))
 
     out = sys.stdout
     out.reconfigure(encoding="utf-8", newline="\n")
@@ -69,12 +89,12 @@ def main():
     out.write(f"delete from delivery_zone where farm_id = current_farm() and carrier = {q(CARRIER)};\n\n")
     for i in range(0, len(rows), 250):
         out.write("insert into delivery_zone (carrier, region, postcode, suburb, zone, "
-                  + ", ".join(DAYS) + ") values\n")
+                  + ", ".join(DAYS) + ", note) values\n")
         chunk = rows[i:i + 250]
         out.write(",\n".join(
             f"  ({q(CARRIER)}, {q(region)}, {q(pc)}, {q(sub)}, {q(zone)}, "
-            + ", ".join("true" if t else "false" for t in ticks) + ")"
-            for region, pc, sub, zone, ticks in chunk))
+            + ", ".join("true" if t else "false" for t in ticks) + f", {q(note)})"
+            for region, pc, sub, zone, ticks, note in chunk))
         out.write("\non conflict do nothing;\n\n")
     sys.stderr.write(f"{len(rows)} rows, {skipped} repeats dropped\n")
 
