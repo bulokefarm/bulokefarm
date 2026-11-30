@@ -360,6 +360,16 @@ and takes web orders; *planned* shows the month. The butcher sees a
 harvest only once it is released to them (`butcher_released_at`), so a
 half-entered order book is not mistaken for the job.
 
+**A harvest's profit is worked out, not kept.** **Sales → Harvests** lets
+a summary down under each harvest: what it sold (meat and delivery, ex
+GST), what it cost line by line (kill fee, butchering by the kilo of
+cold carcass, cartons, other costs), and what is left, as a figure, a
+margin, a head and a kilo. It is added up in the page from the harvest
+and its orders as they stand, so it moves when a delivery fee goes on an
+order or a weight or a cost goes on the harvest, and it says what has
+not gone in yet. Delivery is counted in and out at what customers were
+charged, because the carrier's bill is passed on.
+
 **The butcher is on the farm but not in the herd.** A fourth role.
 `can_read()` now names the roles that read (owner, manager, viewer); a
 butcher is a member and not a reader, so every policy written before
