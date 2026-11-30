@@ -366,8 +366,12 @@ offers it under the fee on the order and on the **Delivery** tab, where
 one button sets every fee that is not its price. The tab also shows how
 each is made up, with the harvest's totals. The farm's margin on
 delivery (`carrier_margin_pct`) is added to the carrier's cost to make
-the price. It is an estimate: one price for a home and one for a
-business wherever it is going, and the fee is what is typed. Whether a delivery is to a home or
+the price. The delivery itself, each carton over and the interstate leg
+are a zone's own figures where the carrier has given them
+(`delivery_rate`, typed on the **Carrier schedule** tab) and the general
+ones where it has not; a suburb's zone is its own row of the schedule,
+since a few postcodes straddle two. It is an estimate, and the fee is
+what is typed. Whether a delivery is to a home or
 a business is the order's `ship_type`; a customer's is
 `customer.delivery_type`, which a new order for them starts with.
 
@@ -832,6 +836,7 @@ rebuild, so anything depending on imported records has to be a seed.
 | 91 | What the carrier charges, to estimate a delivery: `farm_business.carrier_*` (a home price and a business price, the cartons each covers, a charge for each one over, a carton's interstate leg, the collection from the butcher, the fuel levy), typed in **Sales → Settings**. `customer.delivery_type` says whether a customer's deliveries are to a home or a business; `v_customer` gains it at the end. Sales works the estimate out and offers it; the fee is still what is typed on the order |
 | 92 | A margin on delivery, and the carrier's bill: `farm_business.carrier_margin_pct` is added to what the carrier should charge to make the price of a delivery; `harvest.delivery_cost_cents` is the carrier's bill for a harvest's deliveries once it comes, and until then Sales takes the fees less the margin. Two columns, no view changed |
 | 93 | The carrier's note on a suburb: `delivery_zone.note` keeps what the schedule says beside it ("2 day lead time"), shown in Sales wherever the zone is and not calculated with. `v_delivery_postcode` gains `note` at the end |
+| 94 | What the carrier charges zone by zone: `delivery_rate` holds a zone's own home price, business price, charge for each carton over and interstate leg, by the carrier's Zone ID. What a zone does not have is the general figure in `farm_business.carrier_*`. Typed by the owner in **Sales → Carrier schedule**, never in the repo |
 
 ### Seeds
 

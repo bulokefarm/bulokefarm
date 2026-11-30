@@ -253,7 +253,7 @@ const BEEF_REMAINING = { columns: ["Cut", "Choices", "Butchering selection", "Si
 let ME = null, CAN_WRITE = false, OWNER = false;
 const S = { tab: "orders", harvest: null, status: "all", q: "", cq: "", invoiceId: null,
             harvests: [], products: [], options: [], orders: [], customers: [], invoices: [], biz: null,
-            subs: null, camps: null, mstatus: "subscribed", mq: "", mail: [], balance: [], collect: [], past: [] };
+            subs: null, camps: null, mstatus: "subscribed", mq: "", mail: [], balance: [], collect: [], past: [], rates: [] };
 const LOADERS = {
   harvests:  () => q(db.from("v_harvest").select("*").order("harvest_on", { ascending: false })),
   products:  () => q(db.from("product").select("*").order("sort").order("name")),
@@ -262,6 +262,8 @@ const LOADERS = {
   customers: () => q(db.from("v_customer").select("*").order("name").limit(5000)),
   invoices:  () => q(db.from("v_invoice").select("*").order("invoice_no", { ascending: false }).limit(3000)),
   biz:       () => q(db.from("farm_business").select("*").maybeSingle()),
+  // What the carrier charges zone by zone (94). Newer than the rest: a page ahead of its database has none, and uses the general figures.
+  rates:     () => q(db.from("delivery_rate").select("*")).catch(e => { console.warn("rates", e); return []; }),
   subs:      () => q(db.from("v_subscriber").select("*").order("email").limit(20000)),
   // What each harvest has to sell and what is left, in boxes (77). Newer than
   // the rest, so a page ahead of its database shows no balance rather than nothing.
@@ -291,14 +293,29 @@ const boxesAs = (b, n) => b.per_head ? `${halves(n / b.per_head)} ${b.kind === "
 const harvestOf = id => S.harvests.find(h => h.id === id);
 const productOf = optId => { const o = S.options.find(x => x.id === optId); return o && S.products.find(p => p.id === o.product_id); };
 
-// Postcode -> the carrier's zone and days. Fetched as needed, kept.
+// Postcode -> the carrier's zone and days. Fetched as needed, kept. Read
+// suburb by suburb, because a few postcodes straddle two zones or two
+// sets of days: an entry is the postcode's as a whole (every zone it
+// touches, any day any of its suburbs has) with its suburbs in `places`.
 const ZONES = new Map();
 async function zones(pcs){
   const need = [...new Set(pcs.filter(p => p && !ZONES.has(p)))];
   if(!need.length) return;
-  const rows = await q(db.from("v_delivery_postcode").select("postcode,zone,region,mon,tue,wed,thu,fri,sat,note").in("postcode", need));
-  need.forEach(p => ZONES.set(p, null)); rows.forEach(r => ZONES.set(r.postcode, r));
+  const rows = await q(db.from("delivery_zone").select("postcode,suburb,zone,region,mon,tue,wed,thu,fri,sat,note").in("postcode", need).limit(5000));
+  const uniq = a => [...new Set(a.filter(Boolean))];
+  for(const p of need){
+    const rs = rows.filter(r => r.postcode === p);
+    ZONES.set(p, !rs.length ? null : { postcode: p, zone: uniq(rs.map(r => r.zone)).join(" / "), region: rs[0].region, note: uniq(rs.map(r => r.note)).join("; ") || null,
+      mon: rs.some(r => r.mon), tue: rs.some(r => r.tue), wed: rs.some(r => r.wed), thu: rs.some(r => r.thu), fri: rs.some(r => r.fri), sat: rs.some(r => r.sat), places: rs });
+  }
 }
+// The one zone a suburb is in: its own row if the schedule names it, else the
+// postcode's if the whole postcode is in one. Null when it cannot be told.
+const zoneFor = (pc, suburb) => { const z = ZONES.get(pc); if(!z) return null;
+  const hit = z.places.find(r => r.suburb.toLowerCase() === (suburb || "").trim().toLowerCase()); if(hit) return hit.zone;
+  const all = [...new Set(z.places.map(r => r.zone))]; return all.length === 1 ? all[0] : null; };
+// A zone's own prices, if the carrier has given any (migration 94).
+const rateOf = zone => zone ? S.rates.find(r => r.zone.toLowerCase() === zone.toLowerCase()) || null : null;
 const DAYK = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 const zoneDays = z => z ? DAYK.slice(1).filter(d => z[d]).map(d => d[0].toUpperCase() + d.slice(1)).join(", ") : "";
 const runsOn = (z, iso) => !z || !iso || !!z[DAYK[new Date(iso + "T00:00:00").getDay()]];
@@ -318,24 +335,33 @@ const runsOn = (z, iso) => !z || !iso || !!z[DAYK[new Date(iso + "T00:00:00").ge
 // and one for a business wherever it is going, which is as much as the
 // farm has been quoted.
 //
-// x = { id, harvest_id, cartons, business, postcode }
-const hasRates = () => S.biz?.carrier_home_cents != null || S.biz?.carrier_business_cents != null;
+// The delivery itself, each carton over and the interstate leg are the
+// zone's own figures where the carrier has given them (migration 94) and
+// the general ones in Settings where it has not. A business going to a
+// zone that has only a home price is priced as a home there.
+//
+// x = { id, harvest_id, cartons, business, postcode, suburb }
+const hasRates = () => S.biz?.carrier_home_cents != null || S.biz?.carrier_business_cents != null || S.rates.length > 0;
 function carrierEstimate(x){
-  const b = S.biz || {}, base = x.business ? b.carrier_business_cents : b.carrier_home_cents;
+  const b = S.biz || {}, zone = zoneFor(x.postcode, x.suburb), r = rateOf(zone) || {};
+  const asHome = !!x.business && r.business_cents == null && r.home_cents != null, biz = !!x.business && !asHome;
+  const base = biz ? (r.business_cents ?? b.carrier_business_cents) : (r.home_cents ?? b.carrier_home_cents);
   if(base == null || !x.cartons) return null;
-  const covers = (x.business ? b.carrier_business_cartons : b.carrier_home_cartons) || x.cartons;
-  const over = Math.max(0, x.cartons - covers), extra = over * (b.carrier_extra_carton_cents || 0);
-  const z = ZONES.get(x.postcode), interEach = z?.region === "National" ? (b.carrier_interstate_carton_cents || 0) : 0, inter = x.cartons * interEach;
+  const zoned = (biz ? r.business_cents : r.home_cents) != null;
+  const covers = (biz ? b.carrier_business_cartons : b.carrier_home_cartons) || x.cartons;
+  const over = Math.max(0, x.cartons - covers), extra = over * ((r.extra_carton_cents ?? b.carrier_extra_carton_cents) || 0);
+  const z = ZONES.get(x.postcode), interEach = z?.region === "National" ? ((r.interstate_carton_cents ?? b.carrier_interstate_carton_cents) || 0) : 0, inter = x.cartons * interEach;
   // The collection is one job a harvest, and every delivery on it carries its share.
   const others = S.orders.filter(o => o.id !== x.id && o.harvest_id && o.harvest_id === x.harvest_id && o.fulfilment === "delivery" && o.status !== "cancelled")
                          .reduce((a, o) => a + (o.cartons || 0), 0);
   const pickup = Math.round((b.carrier_pickup_cents || 0) * x.cartons / (others + x.cartons));
   const before = base + extra + inter + pickup, levy = Math.round(before * (+b.carrier_fuel_levy_pct || 0) / 100);
   const cost = before + levy, margin = Math.round(cost * (+b.carrier_margin_pct || 0) / 100);
-  return { ...x, base, over, extra, interEach, inter, pickup, levy, cost, margin, cents: cost + margin, offSchedule: ZONES.has(x.postcode) && !z };
+  return { ...x, zone, zoned, asHome, base, over, extra, interEach, inter, pickup, levy, cost, margin, cents: cost + margin, offSchedule: ZONES.has(x.postcode) && !z };
 }
-const estimateOf = o => carrierEstimate({ id: o.id, harvest_id: o.harvest_id, cartons: o.cartons, business: o.ship_type === "Business", postcode: o.to_postcode });
-const feeText = e => [`${e.business ? "business" : "home"} delivery ${money(e.base)}`,
+const estimateOf = o => carrierEstimate({ id: o.id, harvest_id: o.harvest_id, cartons: o.cartons, business: o.ship_type === "Business", postcode: o.to_postcode, suburb: o.to_suburb });
+const feeText = e => [`${e.zone ? e.zone + ", " : ""}${e.business && !e.asHome ? "business" : "home"} delivery ${money(e.base)}${
+    e.asHome ? " (the zone has no business price)" : ""}${e.zoned ? "" : " (the general rate)"}`,
   e.extra ? `${e.over} carton${e.over === 1 ? "" : "s"} over ${money(e.extra)}` : "",
   e.inter ? `interstate ${e.cartons} × ${money(e.interEach)}` : "",
   e.pickup ? `share of the collection ${money(e.pickup)}` : "",
@@ -820,7 +846,8 @@ function feeHint(){
   const o = ED.o, c = S.customers.find(x => x.id === o.customer_id) || {};
   ED.feeEst = null;
   if(!hasRates()){ el.textContent = "No carrier rates are in Settings yet, so there is no estimate of this delivery."; return; }
-  const e = carrierEstimate({ id: o.id, harvest_id: o.harvest_id, cartons: orderSums().cartons, business: o.ship_type === "Business", postcode: shipPc(o, c) });
+  const e = carrierEstimate({ id: o.id, harvest_id: o.harvest_id, cartons: orderSums().cartons, business: o.ship_type === "Business", postcode: shipPc(o, c),
+                             suburb: o.ship_street ? o.ship_suburb : shipFall(c).suburb });
   if(!e){ el.textContent = "Add what they ordered to see an estimate of the delivery."; return; }
   ED.feeEst = e.cents;
   el.innerHTML = `By the carrier's rates about <b>${money(e.cents)}</b> ex GST: ${esc(feeText(e))}.` +
@@ -1821,7 +1848,7 @@ function editInvoice(){
 // (delivery_zone, since migration 70): what an order's expected day is
 // worked out from (88). Read whole, once: a couple of thousand rows, and
 // the API hands over a thousand at a time.
-const SCHED = { rows: null, q: "", zone: "", region: "", day: "" };
+const SCHED = { rows: null, q: "", zone: "", region: "", day: "", ratesOpen: false };
 async function loadSchedule(){
   const all = [];
   for(let from = 0; ; from += 1000){
@@ -1845,6 +1872,29 @@ const firstRun = (z, h) => {
   }
   return null;
 };
+// The carrier's prices zone by zone (migration 94): one row for every zone on
+// the schedule, a blank meaning the general figure in Settings (shown grey).
+// The owner's to type, as the general figures are; saved as each is left.
+function zoneRates(all){
+  const zs = [...new Map(all.map(r => [r.zone, r.region])).entries()].sort((a, b) => a[1] === b[1] ? a[0].localeCompare(b[0]) : a[1] === "VIC" ? -1 : 1);
+  const b = S.biz || {}, g = c => c != null ? (c / 100).toFixed(2) : "";
+  const own = zs.filter(([z]) => rateOf(z)).length;
+  return `<details id="zrates" ${SCHED.ratesOpen ? "open" : ""} style="margin:0 0 14px"><summary style="cursor:pointer;font-size:14px"><b>What the carrier charges, zone by zone</b>
+      <span style="color:var(--ink2)">— ${own} of ${zs.length} zones have a price of their own</span></summary>
+    <p class="lede" style="max-width:900px;margin:10px 0 8px">Ex GST. A blank uses the general figure from <a href="#settings">Settings</a>, shown in grey; so does a zone with nothing typed.
+      A business delivery to a zone with a home price and no business price is estimated as a home delivery there. The cartons a price covers, the collection, the fuel levy and our margin are in Settings.
+      ${OWNER ? "Each figure is saved as you leave it." : "Only an owner can change them."}</p>
+    <div style="overflow-x:auto"><table class="lines"><thead><tr><th>Zone</th><th>Schedule</th><th class="num">A home delivery</th><th class="num">A business delivery</th><th class="num">Each carton over</th>
+      <th class="num">Interstate, a carton</th><th>Where the price is from</th><th></th></tr></thead><tbody>` +
+    zs.map(([zone, region]) => { const r = rateOf(zone) || {};
+      const inp = (f, ph) => `<input class="n" data-zone="${esc(zone)}" data-rate="${f}" value="${r[f] != null ? (r[f] / 100).toFixed(2) : ""}" placeholder="${esc(ph)}" inputmode="decimal" style="width:96px" ${OWNER ? "" : "disabled"}>`;
+      return `<tr><td>${esc(zone)}</td><td>${esc(region)}</td><td class="num">${inp("home_cents", g(b.carrier_home_cents))}</td>
+        <td class="num">${inp("business_cents", r.home_cents != null ? "as a home" : g(b.carrier_business_cents))}</td><td class="num">${inp("extra_carton_cents", g(b.carrier_extra_carton_cents))}</td>
+        <td class="num">${region === "National" ? inp("interstate_carton_cents", g(b.carrier_interstate_carton_cents)) : "—"}</td>
+        <td><input data-zone="${esc(zone)}" data-rate="note" value="${esc(r.note || "")}" placeholder="e.g. the 2024 card" style="min-width:170px" ${OWNER ? "" : "disabled"}></td>
+        <td class="m" data-saved style="color:var(--accent);min-width:46px"></td></tr>`; }).join("") +
+    `</tbody></table></div></details>`;
+}
 const SCHED_MAX = 400;
 async function viewSchedule(){
   if(!SCHED.rows){ $("#out").innerHTML = `<p class="none">Reading the carrier's schedule…</p>`; await loadSchedule(); if(S.tab !== "schedule") return; }
@@ -1853,7 +1903,7 @@ async function viewSchedule(){
   // The harvest whose dates the "first run" column is counted from: the one picked, else the next one with a delivery day.
   const h = harvestOf(S.harvest) || [...S.harvests].reverse().find(x => x.delivery_on && x.status !== "done") || S.harvests.find(x => x.delivery_on) || null;
   const days = DAYK.slice(1), DAYNAME = { mon: "Monday", tue: "Tuesday", wed: "Wednesday", thu: "Thursday", fri: "Friday", sat: "Saturday" };
-  $("#out").innerHTML = !all.length ? `<p class="none">No carrier schedule has been loaded for this farm.</p>` : `
+  $("#out").innerHTML = !all.length ? `<p class="none">No carrier schedule has been loaded for this farm.</p>` : `${zoneRates(all)}
     <div class="controls noprint"><label class="grow">Find<input id="zq" type="search" value="${esc(SCHED.q)}" placeholder="Suburb, postcode or zone"></label>
       <label>Zone<select id="zzone"><option value="">All zones</option>${zonesIn.map(z => `<option ${SCHED.zone === z ? "selected" : ""}>${esc(z)}</option>`).join("")}</select></label>
       <label>Schedule<select id="zregion"><option value="">Both</option>${regions.map(r => `<option ${SCHED.region === r ? "selected" : ""}>${esc(r)}</option>`).join("")}</select></label>
@@ -1881,6 +1931,7 @@ async function viewSchedule(){
   $("#zzone").onchange = e => { SCHED.zone = e.target.value; paint(); };
   $("#zregion").onchange = e => { SCHED.region = e.target.value; paint(); };
   $("#zday").onchange = e => { SCHED.day = e.target.value; paint(); };
+  $("#zrates").ontoggle = e => { SCHED.ratesOpen = e.target.open; };
 }
 
 // ── delivery ────────────────────────────────────────────────────
@@ -1903,7 +1954,7 @@ const collectDate = () => collectOf() ? (collectOf().collect_on || harvestOf(S.h
 function manifest(){
   const h = harvestOf(S.harvest);
   return manifestRows({ farm: ME.farm_name, prefix: S.biz?.order_prefix || "BF", phone: S.biz?.phone, email: S.biz?.email, code: h?.code, deliveryOn: h?.delivery_on,
-    deliveries: deliveries(), zoneOf: pc => ZONES.get(pc)?.zone, collect: collectOn() ? { ...collectFrom(), on: collectDate() } : null });
+    deliveries: deliveries(), zoneOf: (pc, o) => (o && zoneFor(pc, o.to_suburb)) || ZONES.get(pc)?.zone, collect: collectOn() ? { ...collectFrom(), on: collectDate() } : null });
 }
 
 // The label files of the harvest on this page. Read through the call the
@@ -1947,13 +1998,15 @@ function deliveryCosts(rows){
   const diff = (o, e) => !o.delivery_fee_cents ? `<small class="flag">none yet</small>` : o.delivery_fee_cents === e.cents ? `<small>as estimated</small>`
     : `<small class="flag">${o.delivery_fee_cents > e.cents ? "+" : "−"}${money(Math.abs(o.delivery_fee_cents - e.cents))} on the price</small>`;
   return `<h3>What the deliveries should cost</h3>
-    <p class="lede" style="max-width:900px">Each delivery by the carrier's rates, ex GST: ${esc(says)}. The collection is shared between the deliveries by cartons, and the fuel levy is on everything.
+    <p class="lede" style="max-width:900px">Each delivery by the carrier's rates, ex GST. A zone's own price where the carrier has given one (they are on the <a href="#schedule">Carrier schedule</a> tab);
+      otherwise the general figures: ${esc(says)}. The collection is shared between the deliveries by cartons, and the fuel levy is on everything.
       ${pct ? `Our margin of ${pct}% on that makes the price.` : `There is no margin on delivery: the price is the carrier's cost. A margin can be set with the rates.`}
       ${b.carrier_rates_note ? `<br>${esc(b.carrier_rates_note)}` : ""} ${ratesBtn}</p>
     <div style="overflow-x:auto"><table class="lines"><thead><tr><th>ID</th><th>To</th><th class="num">Cartons</th><th class="num">Delivery</th><th class="num">Interstate</th>
       <th class="num">Share of collection</th><th class="num">Fuel levy</th><th class="num">Carrier's cost</th><th class="num">Our margin</th><th class="num">Price, ex GST</th><th class="num">With GST</th><th class="num">Fee on the order</th></tr></thead><tbody>` +
     es.map(({ o, e }) => `<tr><td class="m"><a href="#" data-act="order" data-id="${o.id}">${esc(o.carrier_ref || pad4(o.order_no))}</a></td>
-      <td>${esc(o.to_name)}<br><small>${esc([o.to_suburb, o.to_state].filter(Boolean).join(" "))} · ${o.ship_type === "Business" ? "business" : "home"}</small></td>
+      <td>${esc(o.to_name)}<br><small>${esc([o.to_suburb, o.to_state].filter(Boolean).join(" "))} · ${o.ship_type === "Business" ? "business" : "home"}${
+        e?.zone ? " · " + esc(e.zone) : ""}${e?.asHome ? `<br><span class="flag">no business price for this zone: as a home</span>` : e && !e.zoned ? "<br>general rate" : ""}</small></td>
       <td class="num">${o.cartons}</td>` + (e ? `
       <td class="num">${money(e.base + e.extra)}${e.extra ? `<br><small>${money(e.base)} + ${e.over} over</small>` : ""}</td>
       <td class="num">${e.inter ? money(e.inter) : "—"}${e.inter ? `<br><small>${e.cartons} × ${money(e.interEach)}</small>` : e.offSchedule ? `<br><small class="flag">postcode not on the schedule</small>` : ""}</td>
@@ -2103,7 +2156,7 @@ const BIZ_SPEC = [["abn", "ABN"], ["phone", "Phone"], ["email", "Email"], ["webs
   ["collect_state", "State"], ["collect_postcode", "Postcode", "text", 'inputmode="numeric" maxlength="4"'], ["collect_window", "Time window", "text", 'placeholder="11:00-18:00"'],
   ["collect_note", "Instructions for the driver", "text", 'placeholder="Left blank: Pick up from, and the name"'],
   // What a delivery is estimated from (91). Ex GST, as the carrier quotes them; blank means no estimate.
-  ["h5", "What the carrier charges — a delivery is estimated from these, ex GST", "head"],
+  ["h5", "What the carrier charges — the general figures, ex GST. A zone's own prices are on the Carrier schedule tab", "head"],
   ["carrier_home_cents", "A home delivery", "money"], ["carrier_home_cartons", "…covers this many cartons", "int"],
   ["carrier_business_cents", "A business delivery", "money"], ["carrier_business_cartons", "…covers this many cartons", "int"],
   ["carrier_extra_carton_cents", "Each carton over that", "money"], ["carrier_interstate_carton_cents", "Interstate, a carton on top", "money"],
@@ -2267,6 +2320,19 @@ $("#out").addEventListener("change", safe(async e => {
     if(bad.length) alert("Not uploaded:\n" + bad.join("\n"));
     return;
   }
+  // A zone's price, typed on the Carrier schedule tab: the whole row is kept as it stands, and a row with nothing left in it goes.
+  if(t.dataset.rate){
+    const zone = t.dataset.zone, row = t.closest("tr"), fields = ["home_cents", "business_cents", "extra_carton_cents", "interstate_carton_cents", "note"];
+    const val = f => { const i = row.querySelector(`[data-rate="${f}"]`), raw = i ? i.value.trim() : ""; return raw === "" ? null : f === "note" ? raw : cents(raw); };
+    const v = Object.fromEntries(fields.map(f => [f, val(f)])), had = rateOf(zone), empty = fields.every(f => v[f] == null);
+    if(had && empty) await q(db.from("delivery_rate").delete().eq("id", had.id));
+    else if(had) await q(db.from("delivery_rate").update(v).eq("id", had.id));
+    else if(!empty) await q(db.from("delivery_rate").insert({ zone, ...v }));
+    await reload("rates");
+    if(t.dataset.rate !== "note" && t.value.trim() !== "") t.value = (cents(t.value) / 100).toFixed(2);
+    const tick = row.querySelector("[data-saved]"); if(tick){ tick.textContent = "saved"; setTimeout(() => { tick.textContent = ""; }, 1500); }
+    return;       // not redrawn: what was typed stays where it is
+  }
   if(t.dataset.id && t.dataset.f){
     const fee = t.dataset.f === "delivery_fee_cents", v = fee ? cents(t.value) : (t.value.trim() || null);
     await q(db.from("customer_order").update({ [t.dataset.f]: v }).eq("id", t.dataset.id));
@@ -2324,7 +2390,7 @@ function signIn(){
   if(ME.logo_url) document.querySelector(".masthead img").src = ME.logo_url;
   window.__setFarm?.({ name: ME.farm_name, logo_url: ME.logo_url }); loadFarms();
   try {
-    await reload("harvests", "products", "options", "orders", "customers", "invoices", "biz", "past");
+    await reload("harvests", "products", "options", "orders", "customers", "invoices", "biz", "past", "rates");
   } catch(e){
     $("#out").innerHTML = `<p class="gap"><b>Not available yet.</b> ${esc(e.message)} — the sales migrations (69–72) haven't been run.</p>`;
     return;

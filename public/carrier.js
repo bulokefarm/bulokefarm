@@ -25,7 +25,7 @@ export const labelId = o => o.carrier_ref || pad4(o.order_no);
 //       deliveries: [order…],             as v_order has them: order_no, carrier_ref, cartons, kg, to_name, to_phone,
 //                                         customer_email, deliver_on, expected_on, ship_type, to_street, to_state, to_suburb,
 //                                         to_postcode, ship_instructions
-//       zoneOf(postcode),                 the carrier's zone for a postcode, or ""
+//       zoneOf(postcode, order),          the carrier's zone for a delivery (its suburb's own, where a postcode has two), or ""
 //       collect }                         null, or where and when the carrier collects: { name, street, suburb, state,
 //                                         postcode, window, note, on }
 //
@@ -38,10 +38,10 @@ export const labelId = o => o.carrier_ref || pad4(o.order_no);
 // shop and its address, an 11:00-18:00 window, the farm's phone and email
 // as the contact, "Pick up from …", and every carton.
 export function manifestRows(m){
-  const zone = pc => m.zoneOf(pc) || "";
+  const zone = (pc, o) => m.zoneOf(pc, o) || "";
   const rows = m.deliveries.map(o => ["Delivery", m.farm, m.farm, m.prefix, labelId(o), o.cartons, "", o.to_name, o.to_phone || "",
     o.customer_email || "", "08:00-18:00", { d: o.deliver_on || o.expected_on || m.deliveryOn || "" }, o.ship_type, o.to_street || "", o.to_state || "", o.to_suburb || "",
-    pcCell(o.to_postcode), zone(o.to_postcode), o.ship_instructions || cartonText(o), o.cartons]);
+    pcCell(o.to_postcode), zone(o.to_postcode, o), o.ship_instructions || cartonText(o), o.cartons]);
   const c = m.collect;
   if(c && rows.length){
     const total = rows.reduce((a, r) => a + r[5], 0);
