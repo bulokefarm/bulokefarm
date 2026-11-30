@@ -268,7 +268,7 @@ const LOADERS = {
   balance:   () => q(db.from("v_harvest_balance").select("*")).catch(e => { console.warn("balance", e); return []; }),
   // The day the carrier collects and whether that is a row of the manifest (79).
   // They are the harvest's, and v_harvest cannot be given new columns.
-  collect:   () => q(db.from("harvest").select("id,collect_on,collect_row")).catch(e => { console.warn("collect", e); return []; }),
+  collect:   () => q(db.from("harvest").select("id,collect_on,collect_row,delivery_cost_cents")).catch(e => { console.warn("collect", e); return []; }),
   // Orders from before: what the old shop recorded (81). Looked back on, never added up.
   past:      () => q(db.from("past_order").select("*").order("placed_at", { ascending: false }).limit(5000)).catch(e => { console.warn("past", e); return []; }),
   // Emails to the list (83), with how the sending of each went.
@@ -309,7 +309,9 @@ const runsOn = (z, iso) => !z || !iso || !!z[DAYK[new Date(iso + "T00:00:00").ge
 // up: the delivery itself, by whether it is to a home or a business
 // and how many cartons it is; a carton's interstate leg, for a place on
 // the National schedule; its share, by cartons, of the one collection
-// from the butcher; and the fuel levy on all of it. Ex GST.
+// from the butcher; and the fuel levy on all of it. That is what the
+// carrier should charge (cost). The farm's margin on delivery, a
+// percentage of that (migration 92), makes the price (cents). Ex GST.
 //
 // An estimate and no more: the fee is what is typed on the order, and
 // the carrier's bill is what it turns out to be. One price for a home
@@ -329,14 +331,16 @@ function carrierEstimate(x){
                          .reduce((a, o) => a + (o.cartons || 0), 0);
   const pickup = Math.round((b.carrier_pickup_cents || 0) * x.cartons / (others + x.cartons));
   const before = base + extra + inter + pickup, levy = Math.round(before * (+b.carrier_fuel_levy_pct || 0) / 100);
-  return { ...x, base, over, extra, interEach, inter, pickup, levy, cents: before + levy, offSchedule: ZONES.has(x.postcode) && !z };
+  const cost = before + levy, margin = Math.round(cost * (+b.carrier_margin_pct || 0) / 100);
+  return { ...x, base, over, extra, interEach, inter, pickup, levy, cost, margin, cents: cost + margin, offSchedule: ZONES.has(x.postcode) && !z };
 }
 const estimateOf = o => carrierEstimate({ id: o.id, harvest_id: o.harvest_id, cartons: o.cartons, business: o.ship_type === "Business", postcode: o.to_postcode });
 const feeText = e => [`${e.business ? "business" : "home"} delivery ${money(e.base)}`,
   e.extra ? `${e.over} carton${e.over === 1 ? "" : "s"} over ${money(e.extra)}` : "",
   e.inter ? `interstate ${e.cartons} × ${money(e.interEach)}` : "",
   e.pickup ? `share of the collection ${money(e.pickup)}` : "",
-  e.levy ? `fuel levy ${money(e.levy)}` : ""].filter(Boolean).join(" + ");
+  e.levy ? `fuel levy ${money(e.levy)}` : "",
+  e.margin ? `our margin ${money(e.margin)}` : ""].filter(Boolean).join(" + ");
 
 // ── email ───────────────────────────────────────────────────────
 // The database writes an email (migration 76: a row in `mail`, in words
@@ -1518,13 +1522,15 @@ const HARV_SPEC =[["code", "Code"], ["kind", "Kind", "sel", [["beef", "Beef"], [
   ["retail_ratio", "Carcass to retail", "num"], ["capacity_kg", "For sale, kg (if not carcass × ratio)", "num"],
   ["h4", "What it costs", "head"], ["kill_fee_cents", "Kill fee, per head", "money"], ["butcher_rate_cents", "Butchering, per kg carcass", "money"],
   ["carton_fee_cents", "Per carton", "money"], ["other_cost_cents", "Other costs", "money"],
+  // What the carrier billed for this harvest's deliveries (92). Until it is typed, the summary takes the fees less our margin.
+  ["delivery_cost_cents", "The carrier's bill for its deliveries, ex GST — when it comes", "money"],
   ["butcher_note", "Note to the butcher — printed on the summary", "area", 2], ["note", "Our note", "area", 2]];
 async function editHarvest(id){
   const last = S.harvests[0] || {};
   // Read as it is now, not as it was when this page loaded: a page left
   // open for a day once saved its old copy over a harvest fixed since.
   const h = id ? { ...(await q(db.from("v_harvest").select("*").eq("id", id).single())),
-                   ...(await q(db.from("harvest").select("boxes_for_sale").eq("id", id).single())) } : { kind: "beef", status: "planned", retail_ratio: 0.66, butcher_name: last.butcher_name, pickup_place: last.pickup_place,
+                   ...(await q(db.from("harvest").select("boxes_for_sale,delivery_cost_cents").eq("id", id).single())) } : { kind: "beef", status: "planned", retail_ratio: 0.66, butcher_name: last.butcher_name, pickup_place: last.pickup_place,
     pickup_hours: last.pickup_hours, kill_fee_cents: last.kill_fee_cents, butcher_rate_cents: last.butcher_rate_cents, carton_fee_cents: last.carton_fee_cents };
   // What is left over once the packs are cut is a beef question: a lamb
   // goes out whole or in halves. Until someone opens the sheet, a new
@@ -1583,9 +1589,10 @@ async function editHarvest(id){
 // kilo of carcass, cartons, other), line by line.
 //
 // Ex GST throughout: meat carries none, and the GST on freight is not
-// ours. Delivery is what customers were charged for it, counted in and
-// counted out again, because the carrier's bill is passed on; so it
-// leaves the profit alone and lowers the margin a little.
+// ours. Delivery comes in at what customers were charged for it and
+// goes out at what the carrier is paid: its bill for the harvest once
+// that is typed on the harvest, and until then the fees less the farm's
+// margin on delivery (migration 92).
 const HOPEN = new Set();      // the harvests whose summary is let down
 function harvestSums(h){
   const os = S.orders.filter(o => o.harvest_id === h.id && o.status !== "cancelled");
@@ -1598,15 +1605,18 @@ function harvestSums(h){
   const kill = h.kill_fee_cents != null && h.head ? h.kill_fee_cents * h.head : null, carcass = h.carcass_kg == null ? null : +h.carcass_kg;
   const butcher = h.butcher_rate_cents != null && carcass != null ? Math.round(h.butcher_rate_cents * carcass) : null;
   const cartons = h.carton_fee_cents != null ? h.carton_fee_cents * cartonsN : null, other = h.other_cost_cents;
-  const sales = meat + freight, costs = (kill || 0) + (butcher || 0) + (cartons || 0) + (other || 0) + freight, profit = sales - costs;
+  const pct = +S.biz?.carrier_margin_pct || 0, bill = S.collect.find(x => x.id === h.id)?.delivery_cost_cents ?? null;
+  const carrier = bill != null ? bill : Math.round(freight / (1 + pct / 100));
+  const sales = meat + freight, costs = (kill || 0) + (butcher || 0) + (cartons || 0) + (other || 0) + carrier, profit = sales - costs;
   // What has not gone in yet, in the order it usually does.
   const waiting = [
     carcass == null ? `the cold carcass weight${h.butcher_rate_cents != null ? ", so butchering is not counted" : ""}` : "",
     h.butcher_rate_cents == null ? "the butchering rate" : "",
     h.kill_fee_cents == null ? "the kill fee" : !h.head ? "the head count, so the kill fee is not counted" : "",
     unpacked ? `${unpacked} pack${unpacked === 1 ? " is" : "s are"} not packed and weighed, so ${unpacked === 1 ? "its price is" : "their prices are"} still the estimate` : "",
-    noFee ? `${noFee} of ${dels.length} deliver${dels.length === 1 ? "y has" : "ies have"} no delivery fee yet` : ""].filter(Boolean);
-  return { os, meat, freight, gst, invoiced, paid, dels, noFee, cartonsN, packs, soldKg, kill, carcass, butcher, cartons, other, sales, costs, profit, waiting };
+    noFee ? `${noFee} of ${dels.length} deliver${dels.length === 1 ? "y has" : "ies have"} no delivery fee yet` : "",
+    dels.length && bill == null ? "the carrier's bill for the deliveries" : ""].filter(Boolean);
+  return { os, meat, freight, gst, invoiced, paid, dels, noFee, cartonsN, packs, soldKg, kill, carcass, butcher, cartons, other, carrier, bill, pct, sales, costs, profit, waiting };
 }
 function harvestDrawer(h, cols){
   const s = harvestSums(h), row = (label, val, cls = "", sub = "") => `<div class="r ${cls}"><span>${label}${sub ? `<small>${sub}</small>` : ""}</span><span>${val}</span></div>`;
@@ -1627,7 +1637,8 @@ function harvestDrawer(h, cols){
       ${row("Butchering", s.butcher == null ? blank : money(s.butcher), "",
             `${s.carcass == null ? "cold carcass weight to come" : kg(s.carcass) + " kg cold carcass"} × ${h.butcher_rate_cents == null ? "no rate" : money(h.butcher_rate_cents) + " a kg"}`)}
       ${row("Cartons", s.cartons == null ? "—" : money(s.cartons), "", `${s.cartonsN} carton${s.cartonsN === 1 ? "" : "s"}${h.carton_fee_cents == null ? ", no fee each" : " × " + money(h.carton_fee_cents)}`)}
-      ${row("Delivery, paid to the carrier", money(s.freight), "", "what customers were charged for it")}
+      ${row("Delivery, paid to the carrier", money(s.carrier), "",
+            s.bill != null ? "the carrier's bill" : s.pct ? `the fees less our ${s.pct}% margin, until the carrier's bill is in` : "what customers were charged, until the carrier's bill is in")}
       ${row("Other costs", s.other == null ? "—" : money(s.other))}
       ${row("Costs", money(s.costs), "t")}</div>
     <div><h4>What is left${s.waiting.length ? " <small>· so far</small>" : ""}</h4>
@@ -1637,7 +1648,7 @@ function harvestDrawer(h, cols){
       ${s.soldKg ? row("A kilo sold", per(s.profit, s.soldKg), "", `sales ${per(s.sales, s.soldKg)} · costs ${per(s.costs, s.soldKg)}`) : ""}
       ${s.carcass ? row("A kilo of carcass", per(s.profit, s.carcass)) : ""}</div></div>
     ${s.waiting.length ? `<p class="gap" style="margin:14px 0 0"><b>Not final.</b> Still to go in: ${s.waiting.map(esc).join("; ")}. The figures move as each does.</p>` : ""}
-    <p class="lede noprint" style="margin:10px 0 0">The kill fee, the butchering rate, the cold carcass weight, the carton fee and other costs are the harvest's: click its row to change them. A delivery fee is its order's.</p>
+    <p class="lede noprint" style="margin:10px 0 0">The kill fee, the butchering rate, the cold carcass weight, the carton fee, other costs and the carrier's bill are the harvest's: click its row to change them. A delivery fee is its order's.</p>
   </div></td></tr>`;
 }
 
@@ -1915,6 +1926,49 @@ const labelsHtml = h => !h ? "" : `<h3>Shipping labels</h3>
     : `<p class="none">No label files yet.</p>`}
   ${CAN_WRITE && !LABELS.err ? `<div class="controls noprint"><label>Add label files — PDF, or a photo<input type="file" id="labelfile" accept="application/pdf,image/png,image/jpeg" multiple></label>
     <span id="labelmsg" style="font-size:13px;padding-bottom:9px"></span></div>` : ""}`;
+// What each delivery should cost and how that is made up, with the harvest's
+// total: the carrier's bill, near enough, if its rates in Settings are right.
+// One row a delivery; "Fee on the order" is what the customer is being charged,
+// and says so when it is not the estimate.
+function deliveryCosts(rows){
+  const b = S.biz || {};
+  const ratesBtn = `<button type="button" class="ghost small noprint" data-act="rates">${OWNER ? "Change the rates" : "See the rates"}</button>`;
+  if(!hasRates()) return `<h3>What the deliveries should cost</h3><p class="lede" style="max-width:820px">Type what the carrier charges in Settings and each delivery is costed here, with the total. ${ratesBtn}</p>`;
+  const es = rows.map(o => ({ o, e: estimateOf(o) })), got = es.filter(x => x.e), sum = f => got.reduce((a, x) => a + f(x), 0), gstOn = c => Math.round(c * 0.10);
+  const tot = { cartons: sum(x => x.o.cartons), base: sum(x => x.e.base + x.e.extra), inter: sum(x => x.e.inter), pickup: sum(x => x.e.pickup), levy: sum(x => x.e.levy),
+                cost: sum(x => x.e.cost), margin: sum(x => x.e.margin),
+                cents: sum(x => x.e.cents), gst: sum(x => gstOn(x.e.cents)), fee: rows.reduce((a, o) => a + (o.delivery_fee_cents || 0), 0) };
+  const pct = +b.carrier_margin_pct || 0;
+  const says = [b.carrier_home_cents != null ? `a home ${money(b.carrier_home_cents)}${b.carrier_home_cartons ? ` (up to ${b.carrier_home_cartons} cartons)` : ""}` : "",
+    b.carrier_business_cents != null ? `a business ${money(b.carrier_business_cents)}${b.carrier_business_cartons ? ` (up to ${b.carrier_business_cartons})` : ""}` : "",
+    b.carrier_extra_carton_cents ? `${money(b.carrier_extra_carton_cents)} each carton over` : "", b.carrier_interstate_carton_cents ? `interstate ${money(b.carrier_interstate_carton_cents)} a carton` : "",
+    b.carrier_pickup_cents ? `the collection ${money(b.carrier_pickup_cents)}` : "", +b.carrier_fuel_levy_pct ? `fuel levy ${+b.carrier_fuel_levy_pct}%` : ""].filter(Boolean).join(", ");
+  const diff = (o, e) => !o.delivery_fee_cents ? `<small class="flag">none yet</small>` : o.delivery_fee_cents === e.cents ? `<small>as estimated</small>`
+    : `<small class="flag">${o.delivery_fee_cents > e.cents ? "+" : "−"}${money(Math.abs(o.delivery_fee_cents - e.cents))} on the price</small>`;
+  return `<h3>What the deliveries should cost</h3>
+    <p class="lede" style="max-width:900px">Each delivery by the carrier's rates, ex GST: ${esc(says)}. The collection is shared between the deliveries by cartons, and the fuel levy is on everything.
+      ${pct ? `Our margin of ${pct}% on that makes the price.` : `There is no margin on delivery: the price is the carrier's cost. A margin can be set with the rates.`}
+      ${b.carrier_rates_note ? `<br>${esc(b.carrier_rates_note)}` : ""} ${ratesBtn}</p>
+    <div style="overflow-x:auto"><table class="lines"><thead><tr><th>ID</th><th>To</th><th class="num">Cartons</th><th class="num">Delivery</th><th class="num">Interstate</th>
+      <th class="num">Share of collection</th><th class="num">Fuel levy</th><th class="num">Carrier's cost</th><th class="num">Our margin</th><th class="num">Price, ex GST</th><th class="num">With GST</th><th class="num">Fee on the order</th></tr></thead><tbody>` +
+    es.map(({ o, e }) => `<tr><td class="m"><a href="#" data-act="order" data-id="${o.id}">${esc(o.carrier_ref || pad4(o.order_no))}</a></td>
+      <td>${esc(o.to_name)}<br><small>${esc([o.to_suburb, o.to_state].filter(Boolean).join(" "))} · ${o.ship_type === "Business" ? "business" : "home"}</small></td>
+      <td class="num">${o.cartons}</td>` + (e ? `
+      <td class="num">${money(e.base + e.extra)}${e.extra ? `<br><small>${money(e.base)} + ${e.over} over</small>` : ""}</td>
+      <td class="num">${e.inter ? money(e.inter) : "—"}${e.inter ? `<br><small>${e.cartons} × ${money(e.interEach)}</small>` : e.offSchedule ? `<br><small class="flag">postcode not on the schedule</small>` : ""}</td>
+      <td class="num">${money(e.pickup)}</td><td class="num">${money(e.levy)}</td>
+      <td class="num">${money(e.cost)}</td><td class="num">${e.margin ? money(e.margin) : "—"}</td>
+      <td class="num"><b>${money(e.cents)}</b></td><td class="num">${money(e.cents + gstOn(e.cents))}</td>
+      <td class="num">${money(o.delivery_fee_cents || 0)}<br>${diff(o, e)}</td></tr>`
+      : `<td class="num" colspan="8"><small class="flag">${o.cartons ? "no rate for this kind of delivery" : "no cartons on the order yet"}</small></td><td class="num">${money(o.delivery_fee_cents || 0)}</td></tr>`)).join("") +
+    `</tbody><tfoot><tr><td colspan="2"><b>The harvest</b> · ${got.length} deliver${got.length === 1 ? "y" : "ies"}</td><td class="num">${tot.cartons}</td>
+      <td class="num">${money(tot.base)}</td><td class="num">${tot.inter ? money(tot.inter) : "—"}</td><td class="num">${money(tot.pickup)}</td><td class="num">${money(tot.levy)}</td>
+      <td class="num">${money(tot.cost)}</td><td class="num">${tot.margin ? money(tot.margin) : "—"}</td>
+      <td class="num"><b>${money(tot.cents)}</b></td><td class="num">${money(tot.cents + tot.gst)}</td>
+      <td class="num">${money(tot.fee)}${tot.fee !== tot.cents ? `<br><small class="flag">${tot.fee > tot.cents ? "+" : "−"}${money(Math.abs(tot.fee - tot.cents))} on the price</small>` : `<br><small>as estimated</small>`}</td></tr></tfoot></table></div>
+    <p class="lede" style="max-width:900px;margin-top:8px">If those rates are right the carrier's bill for this harvest should come to about <b>${money(tot.cost)}</b> ex GST${pct ? `, and the prices to <b>${money(tot.cents)}</b>: ${money(tot.margin)} over` : ""}.
+      A price moves when a delivery is added, a carton count changes, a delivery turns out to be a business or the rates do; a fee already on an order stays as it is until it is changed, above or on the order.</p>`;
+}
 async function viewDelivery(){
   if(!harvestOf(S.harvest)) S.harvest = (S.harvests.find(h => S.orders.some(o => o.harvest_id === h.id && o.fulfilment === "delivery")) || S.harvests[0] || {}).id || null;
   const h = harvestOf(S.harvest), rows = deliveries(), c = collectFrom(), gaps = collectGaps(c);
@@ -1940,15 +1994,18 @@ async function viewDelivery(){
         <td>${z ? esc(z.zone) + `<br><small>${esc(zoneDays(z))}</small>` : "—"}</td>
         <td><input type="date" data-id="${o.id}" data-f="deliver_on" value="${esc(o.deliver_on || "")}" ${CAN_WRITE ? "" : "disabled"} style="width:150px">${!o.deliver_on && o.expected_on ? `<small style="display:block;margin-top:3px">expected ${esc(fmtDay(o.expected_on))}</small>` : ""}</td>
         <td class="num"><input class="n" data-id="${o.id}" data-f="delivery_fee_cents" value="${(o.delivery_fee_cents / 100).toFixed(2)}" inputmode="decimal" ${CAN_WRITE ? "" : "disabled"} style="width:90px">${
-          est ? `<small style="display:block;margin-top:3px" title="${esc(feeText(est))}">${o.delivery_fee_cents === est.cents ? "as estimated" : "est. " + money(est.cents)}${o.ship_type === "Business" ? " · business" : ""}</small>` : ""}</td>
+          est ? `<small style="display:block;margin-top:3px" title="${esc(feeText(est))}">${o.delivery_fee_cents === est.cents ? "as estimated" : "price " + money(est.cents)}${o.ship_type === "Business" ? " · business" : ""}</small>` : ""}</td>
         <td class="num">${o.cartons}</td>
         <td><input data-id="${o.id}" data-f="ship_instructions" value="${esc(o.ship_instructions || "")}" placeholder="${esc(cartonText(o))}" ${CAN_WRITE ? "" : "disabled"}></td>
         <td><input data-id="${o.id}" data-f="carrier_no" value="${esc(o.carrier_no || "")}" placeholder="DET…" ${CAN_WRITE ? "" : "disabled"} style="width:140px"></td>
         <td><input data-id="${o.id}" data-f="tracking_url" value="${esc(o.tracking_url || "")}" ${CAN_WRITE ? "" : "disabled"}></td></tr>`; }).join("") +
       `</tbody><tfoot><tr><td colspan="5">${rows.length} deliver${rows.length === 1 ? "y" : "ies"}</td><td class="num">${money(rows.reduce((a, o) => a + (o.delivery_fee_cents || 0), 0))}</td><td class="num">${cartons}</td><td colspan="3"></td></tr></tfoot></table></div>
-      ${(n => hasRates() && n && CAN_WRITE ? `<p class="noprint" style="margin:8px 0 0"><button type="button" class="ghost" data-act="fillfees">Put the estimate on the ${n} with no fee</button>
-        <span style="font-size:13px;color:var(--ink2);margin-left:8px">From the carrier's rates in <a href="#settings">Settings</a>. Each can be changed afterwards.</span></p>`
-        : !hasRates() ? `<p class="lede noprint" style="margin:8px 0 0">Type the carrier's rates in <a href="#settings">Settings</a> and each delivery's fee is estimated here.</p>` : "")(rows.filter(o => !o.delivery_fee_cents && estimateOf(o)).length)}
+      ${((off, blank) => hasRates() && off && CAN_WRITE ? `<p class="noprint" style="margin:8px 0 0"><button type="button" class="ghost" data-act="fillfees">${
+          off === blank ? `Put the price on the ${off} with no fee` : `Set the ${off} fee${off === 1 ? "" : "s"} that differ${off === 1 ? "s" : ""} to ${off === 1 ? "its" : "their"} price`}</button>
+        <span style="font-size:13px;color:var(--ink2);margin-left:8px">From the carrier's rates and our margin in <a href="#settings">Settings</a>. It asks first, and each can be changed afterwards.</span></p>`
+        : !hasRates() ? `<p class="lede noprint" style="margin:8px 0 0">Type the carrier's rates in <a href="#settings">Settings</a> and each delivery's fee is estimated here.</p>` : "")(
+        rows.filter(o => { const e = estimateOf(o); return e && (o.delivery_fee_cents || 0) !== e.cents; }).length, rows.filter(o => !o.delivery_fee_cents && estimateOf(o)).length)}
+      ${deliveryCosts(rows)}
       <h3>The collection</h3>
       ${gaps.length ? `<p class="gap"><b>The collection has no ${esc(gaps.join(", "))}.</b> The carrier picks the cartons up from the butcher before delivering them, and needs the address.
           Fill it in under <a href="#settings">Settings → Where the carrier collects from</a>.</p>`
@@ -2050,6 +2107,8 @@ const BIZ_SPEC = [["abn", "ABN"], ["phone", "Phone"], ["email", "Email"], ["webs
   ["carrier_business_cents", "A business delivery", "money"], ["carrier_business_cartons", "…covers this many cartons", "int"],
   ["carrier_extra_carton_cents", "Each carton over that", "money"], ["carrier_interstate_carton_cents", "Interstate, a carton on top", "money"],
   ["carrier_pickup_cents", "The collection from the butcher", "money"], ["carrier_fuel_levy_pct", "Fuel levy, %", "num"],
+  // Ours, not the carrier's (92): what is added to the carrier's charge to make the price of a delivery.
+  ["carrier_margin_pct", "Our margin on delivery, %", "num"],
   ["carrier_rates_note", "Where these rates came from, and when", "text", 'placeholder="e.g. the carrier\u2019s quote of March"']];
 function viewSettings(){
   $("#out").innerHTML = `<h2>The invoice letterhead</h2><p class="lede">The name and address come from the farm; the rest is here. Only an owner can change it.</p>
@@ -2070,6 +2129,8 @@ function viewSettings(){
         <td>${m.status === "sent" ? "Sent" : m.status === "failed" ? `<span class="flag">Not sent</span> — ${esc(m.error || "")}` : "Queued"}</td>
         <td>${m.status === "failed" && CAN_WRITE ? `<button type="button" class="ghost small" data-act="mailretry" data-id="${m.id}">Try again</button>` : ""}</td></tr>`).join("") + `</tbody></table>`
      : `<p class="none">Nothing has been emailed yet.</p>`);
+  // Come here for one thing (the carrier's rates, from the Delivery tab): go to it.
+  if(S.focus){ const el = $(`#bizf [name="${S.focus}"]`); S.focus = null; if(el){ el.closest("label").scrollIntoView({ block: "center" }); if(OWNER) el.focus({ preventScroll: true }); } }
 }
 
 // ── clicks on the page ──────────────────────────────────────────
@@ -2108,11 +2169,12 @@ $("#out").addEventListener("click", safe(async e => {
   if(a.act === "inv") openInvoice(a.id);
   if(a.act === "backinv") go("invoices");
   if(a.act === "editinv") editInvoice();
+  if(a.act === "rates"){ S.focus = "carrier_home_cents"; go("settings"); }
   if(a.act === "fillfees"){
-    const todo = deliveries().filter(o => !o.delivery_fee_cents).map(o => ({ o, e: estimateOf(o) })).filter(x => x.e);
+    const todo = deliveries().map(o => ({ o, e: estimateOf(o) })).filter(x => x.e && (x.o.delivery_fee_cents || 0) !== x.e.cents);
     if(!todo.length) return;
-    if(!confirm(`Put these estimated delivery fees, ex GST, on their orders?\n\n${todo.map(x => `${x.o.ref}  ${x.o.to_suburb || ""}  ${money(x.e.cents)}`).join("\n")}\n\n` +
-                `They are estimates from the carrier\u2019s rates in Settings. An invoice already raised does not change until it is brought up to date from its order.`)) return;
+    if(!confirm(`Set these delivery fees, ex GST, on their orders?\n\n${todo.map(x => `${x.o.ref}  ${x.o.to_suburb || ""}  ${x.o.delivery_fee_cents ? money(x.o.delivery_fee_cents) + " to " : ""}${money(x.e.cents)}`).join("\n")}\n\n` +
+                `They are worked out from the carrier\u2019s rates and our margin in Settings. An invoice already raised does not change until it is brought up to date from its order.`)) return;
     for(const x of todo) await q(db.from("customer_order").update({ delivery_fee_cents: x.e.cents }).eq("id", x.o.id));
     await reload("orders", "harvests"); viewDelivery();
   }

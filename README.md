@@ -363,9 +363,11 @@ Settings** (`farm_business.carrier_*`), never in the repo. From them
 Sales estimates each delivery (`carrierEstimate` in `public/sales.html`:
 the collection is shared between a harvest's deliveries by cartons) and
 offers it under the fee on the order and on the **Delivery** tab, where
-one button puts it on every delivery that has no fee. It is an
-estimate: one price for a home and one for a business wherever it is
-going, and the fee is what is typed. Whether a delivery is to a home or
+one button sets every fee that is not its price. The tab also shows how
+each is made up, with the harvest's totals. The farm's margin on
+delivery (`carrier_margin_pct`) is added to the carrier's cost to make
+the price. It is an estimate: one price for a home and one for a
+business wherever it is going, and the fee is what is typed. Whether a delivery is to a home or
 a business is the order's `ship_type`; a customer's is
 `customer.delivery_type`, which a new order for them starts with.
 
@@ -382,8 +384,10 @@ by the kilo of cold carcass, cartons, other costs), and what is left, as a figur
 margin, a head and a kilo. It is added up in the page from the harvest
 and its orders as they stand, so it moves when a delivery fee goes on an
 order or a weight or a cost goes on the harvest, and it says what has
-not gone in yet. Delivery is counted in and out at what customers were
-charged, because the carrier's bill is passed on.
+not gone in yet. Delivery comes in at what customers were charged and
+goes out at what the carrier is paid: its bill for the harvest
+(`harvest.delivery_cost_cents`) once that is typed, and until then the
+fees less the farm's margin on delivery.
 
 **The butcher is on the farm but not in the herd.** A fourth role.
 `can_read()` now names the roles that read (owner, manager, viewer); a
@@ -826,6 +830,7 @@ rebuild, so anything depending on imported records has to be a seed.
 | 89 | One invoice an order, in stages. `v_invoice` gains `order_status`, `stage`, `deposit_cents`, `due_now_cents`, `due_later_cents` and `delivery_pending`: an invoice asks for the deposit until its order is marked complete and for everything outstanding after that, and says when a delivery is still to be added. `issue_invoice()` replaced whole: an order that has an invoice has it brought up to date from the order (same number) instead of getting another. `mail_invoice()` replaced whole to ask for what the invoice asks for. The invoice in Sales is in the farm's green |
 | 90 | The kill fee is a head: `v_harvest.cost_cents` counts `kill_fee_cents` for every head (it was added in once, as if it were the bill for the lot). A harvest with a kill fee and no head count has no kill cost until the head count is in. `v_harvest` replaced whole, columns as they were |
 | 91 | What the carrier charges, to estimate a delivery: `farm_business.carrier_*` (a home price and a business price, the cartons each covers, a charge for each one over, a carton's interstate leg, the collection from the butcher, the fuel levy), typed in **Sales → Settings**. `customer.delivery_type` says whether a customer's deliveries are to a home or a business; `v_customer` gains it at the end. Sales works the estimate out and offers it; the fee is still what is typed on the order |
+| 92 | A margin on delivery, and the carrier's bill: `farm_business.carrier_margin_pct` is added to what the carrier should charge to make the price of a delivery; `harvest.delivery_cost_cents` is the carrier's bill for a harvest's deliveries once it comes, and until then Sales takes the fees less the margin. Two columns, no view changed |
 
 ### Seeds
 
