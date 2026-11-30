@@ -354,6 +354,21 @@ not have gets no expected day and the harvest's "from" dates as before.
 It does not move with the calendar: change the harvest's days, or type
 a day on the order.
 
+**A delivery's fee is estimated from the carrier's card.** The carrier
+quotes the same way for every delivery: a price for a home and one for
+a business, each covering so many cartons with a charge for each one
+over; a price a carton for the interstate leg; one collection from the
+butcher a harvest; a fuel levy on the lot. Those are in **Sales →
+Settings** (`farm_business.carrier_*`), never in the repo. From them
+Sales estimates each delivery (`carrierEstimate` in `public/sales.html`:
+the collection is shared between a harvest's deliveries by cartons) and
+offers it under the fee on the order and on the **Delivery** tab, where
+one button puts it on every delivery that has no fee. It is an
+estimate: one price for a home and one for a business wherever it is
+going, and the fee is what is typed. Whether a delivery is to a home or
+a business is the order's `ship_type`; a customer's is
+`customer.delivery_type`, which a new order for them starts with.
+
 **A harvest is what orders are placed against.** One kill: its dates,
 its butcher, what it should yield. *Open* shows its dates on the website
 and takes web orders; *planned* shows the month. The butcher sees a
@@ -810,6 +825,7 @@ rebuild, so anything depending on imported records has to be a seed.
 | 88 | When a delivery is expected. `expected_delivery_on()` is the carrier's first run to a suburb on or after the day a harvest's deliveries start (its interstate day for the National schedule), from `delivery_zone`; `v_order` gains `expected_on` at the end. `queue_order_mail()`, `place_order()` and `butcher_delivery()` replaced whole to use it: the confirmation and the website's thank-you page say "Delivery: expected …" where they said "from" the harvest's dates, and the manifest and the butcher's list carry that day when none is typed on the order. **Sales → Carrier schedule** lists the schedule to search |
 | 89 | One invoice an order, in stages. `v_invoice` gains `order_status`, `stage`, `deposit_cents`, `due_now_cents`, `due_later_cents` and `delivery_pending`: an invoice asks for the deposit until its order is marked complete and for everything outstanding after that, and says when a delivery is still to be added. `issue_invoice()` replaced whole: an order that has an invoice has it brought up to date from the order (same number) instead of getting another. `mail_invoice()` replaced whole to ask for what the invoice asks for. The invoice in Sales is in the farm's green |
 | 90 | The kill fee is a head: `v_harvest.cost_cents` counts `kill_fee_cents` for every head (it was added in once, as if it were the bill for the lot). A harvest with a kill fee and no head count has no kill cost until the head count is in. `v_harvest` replaced whole, columns as they were |
+| 91 | What the carrier charges, to estimate a delivery: `farm_business.carrier_*` (a home price and a business price, the cartons each covers, a charge for each one over, a carton's interstate leg, the collection from the butcher, the fuel levy), typed in **Sales → Settings**. `customer.delivery_type` says whether a customer's deliveries are to a home or a business; `v_customer` gains it at the end. Sales works the estimate out and offers it; the fee is still what is typed on the order |
 
 ### Seeds
 
