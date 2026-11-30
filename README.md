@@ -362,8 +362,8 @@ half-entered order book is not mistaken for the job.
 
 **A harvest's profit is worked out, not kept.** **Sales → Harvests** lets
 a summary down under each harvest: what it sold (meat and delivery, ex
-GST), what it cost line by line (kill fee, butchering by the kilo of
-cold carcass, cartons, other costs), and what is left, as a figure, a
+GST), what it cost line by line (the kill fee for every head, butchering
+by the kilo of cold carcass, cartons, other costs), and what is left, as a figure, a
 margin, a head and a kilo. It is added up in the page from the harvest
 and its orders as they stand, so it moves when a delivery fee goes on an
 order or a weight or a cost goes on the harvest, and it says what has
@@ -809,6 +809,7 @@ rebuild, so anything depending on imported records has to be a seed.
 | 87 | A customer's delivery address: `customer.delivery_name`, `_phone`, `_street`, `_suburb`, `_state`, `_postcode`, for someone whose deliveries go somewhere other than their own address. A delivery goes to what is typed on the order, else to the customer's delivery address, else to their own; a pick-up and an order from the website are as they were. `v_order` (same columns) and `butcher_sheet()` replaced whole to follow that rule, and `v_customer` gains the new columns at the end. Nothing changes for a customer who has none |
 | 88 | When a delivery is expected. `expected_delivery_on()` is the carrier's first run to a suburb on or after the day a harvest's deliveries start (its interstate day for the National schedule), from `delivery_zone`; `v_order` gains `expected_on` at the end. `queue_order_mail()`, `place_order()` and `butcher_delivery()` replaced whole to use it: the confirmation and the website's thank-you page say "Delivery: expected …" where they said "from" the harvest's dates, and the manifest and the butcher's list carry that day when none is typed on the order. **Sales → Carrier schedule** lists the schedule to search |
 | 89 | One invoice an order, in stages. `v_invoice` gains `order_status`, `stage`, `deposit_cents`, `due_now_cents`, `due_later_cents` and `delivery_pending`: an invoice asks for the deposit until its order is marked complete and for everything outstanding after that, and says when a delivery is still to be added. `issue_invoice()` replaced whole: an order that has an invoice has it brought up to date from the order (same number) instead of getting another. `mail_invoice()` replaced whole to ask for what the invoice asks for. The invoice in Sales is in the farm's green |
+| 90 | The kill fee is a head: `v_harvest.cost_cents` counts `kill_fee_cents` for every head (it was added in once, as if it were the bill for the lot). A harvest with a kill fee and no head count has no kill cost until the head count is in. `v_harvest` replaced whole, columns as they were |
 
 ### Seeds
 

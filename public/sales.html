@@ -1455,7 +1455,7 @@ const HARV_SPEC =[["code", "Code"], ["kind", "Kind", "sel", [["beef", "Beef"], [
   ["h2", "Butcher and pick-up", "head"], ["butcher_name", "Butcher"], ["pickup_place", "Pick-up place"], ["pickup_hours", "Pick-up hours"],
   ["h3", "What it yields", "head"], ["head", "Head", "int"], ["boxes_for_sale", "Boxes for sale — blank to work it out", "int"], ["live_kg", "Live weight, kg", "num"], ["carcass_kg", "Cold carcass, kg", "num"],
   ["retail_ratio", "Carcass to retail", "num"], ["capacity_kg", "For sale, kg (if not carcass × ratio)", "num"],
-  ["h4", "What it costs", "head"], ["kill_fee_cents", "Kill fee", "money"], ["butcher_rate_cents", "Butchering, per kg carcass", "money"],
+  ["h4", "What it costs", "head"], ["kill_fee_cents", "Kill fee, per head", "money"], ["butcher_rate_cents", "Butchering, per kg carcass", "money"],
   ["carton_fee_cents", "Per carton", "money"], ["other_cost_cents", "Other costs", "money"],
   ["butcher_note", "Note to the butcher — printed on the summary", "area", 2], ["note", "Our note", "area", 2]];
 async function editHarvest(id){
@@ -1518,8 +1518,8 @@ async function editHarvest(id){
 // Worked out here, from the harvest and its orders as they stand, so it
 // moves when a delivery fee goes on an order, when the cold carcass
 // weight goes on the harvest, and when any cost does. The costs are the
-// ones v_harvest adds up (kill fee, butchering by the kilo of carcass,
-// cartons, other), line by line.
+// ones v_harvest adds up (the kill fee for every head, butchering by the
+// kilo of carcass, cartons, other), line by line.
 //
 // Ex GST throughout: meat carries none, and the GST on freight is not
 // ours. Delivery is what customers were charged for it, counted in and
@@ -1533,7 +1533,8 @@ function harvestSums(h){
         invoiced = sum(o => o.total_cents), paid = sum(o => o.paid_cents);
   const dels = os.filter(o => o.fulfilment === "delivery"), noFee = dels.filter(o => !o.delivery_fee_cents).length;
   const cartonsN = sum(o => o.cartons), packs = sum(o => o.packs), soldKg = sum(o => o.kg), unpacked = sum(o => o.unpacked);
-  const kill = h.kill_fee_cents, carcass = h.carcass_kg == null ? null : +h.carcass_kg;
+  // The kill fee is a head (migration 90): no head count, no kill cost yet.
+  const kill = h.kill_fee_cents != null && h.head ? h.kill_fee_cents * h.head : null, carcass = h.carcass_kg == null ? null : +h.carcass_kg;
   const butcher = h.butcher_rate_cents != null && carcass != null ? Math.round(h.butcher_rate_cents * carcass) : null;
   const cartons = h.carton_fee_cents != null ? h.carton_fee_cents * cartonsN : null, other = h.other_cost_cents;
   const sales = meat + freight, costs = (kill || 0) + (butcher || 0) + (cartons || 0) + (other || 0) + freight, profit = sales - costs;
@@ -1541,7 +1542,7 @@ function harvestSums(h){
   const waiting = [
     carcass == null ? `the cold carcass weight${h.butcher_rate_cents != null ? ", so butchering is not counted" : ""}` : "",
     h.butcher_rate_cents == null ? "the butchering rate" : "",
-    kill == null ? "the kill fee" : "",
+    h.kill_fee_cents == null ? "the kill fee" : !h.head ? "the head count, so the kill fee is not counted" : "",
     unpacked ? `${unpacked} pack${unpacked === 1 ? " is" : "s are"} not packed and weighed, so ${unpacked === 1 ? "its price is" : "their prices are"} still the estimate` : "",
     noFee ? `${noFee} of ${dels.length} deliver${dels.length === 1 ? "y has" : "ies have"} no delivery fee yet` : ""].filter(Boolean);
   return { os, meat, freight, gst, invoiced, paid, dels, noFee, cartonsN, packs, soldKg, kill, carcass, butcher, cartons, other, sales, costs, profit, waiting };
@@ -1560,7 +1561,8 @@ function harvestDrawer(h, cols){
       ${row("Paid", money(s.paid))}
       ${row("Owing", money(s.invoiced - s.paid))}</div>
     <div><h4>Costs</h4>
-      ${row("Kill fee", s.kill == null ? blank : money(s.kill))}
+      ${row("Kill fee", s.kill == null ? blank : money(s.kill), "",
+            h.kill_fee_cents == null ? "" : `${h.head ? h.head + " head" : "head count to come"} × ${money(h.kill_fee_cents)}`)}
       ${row("Butchering", s.butcher == null ? blank : money(s.butcher), "",
             `${s.carcass == null ? "cold carcass weight to come" : kg(s.carcass) + " kg cold carcass"} × ${h.butcher_rate_cents == null ? "no rate" : money(h.butcher_rate_cents) + " a kg"}`)}
       ${row("Cartons", s.cartons == null ? "—" : money(s.cartons), "", `${s.cartonsN} carton${s.cartonsN === 1 ? "" : "s"}${h.carton_fee_cents == null ? ", no fee each" : " × " + money(h.carton_fee_cents)}`)}
