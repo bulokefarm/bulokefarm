@@ -20,15 +20,18 @@ export const labelId = o => o.carrier_ref || pad4(o.order_no);
 // The rows under the heading row.
 //
 // m = { farm, prefix, phone, email,       the sender, as on the letterhead
-//       code, deliveryOn,                 the harvest: its code, and its delivery day for orders with none of their own
+//       code, deliveryOn,                 the harvest: its code, and its delivery day for an order with no day of its own
+//                                         and none from the carrier's schedule
 //       deliveries: [order…],             as v_order has them: order_no, carrier_ref, cartons, kg, to_name, to_phone,
-//                                         customer_email, deliver_on, ship_type, to_street, to_state, to_suburb,
+//                                         customer_email, deliver_on, expected_on, ship_type, to_street, to_state, to_suburb,
 //                                         to_postcode, ship_instructions
 //       zoneOf(postcode),                 the carrier's zone for a postcode, or ""
 //       collect }                         null, or where and when the carrier collects: { name, street, suburb, state,
 //                                         postcode, window, note, on }
 //
 // A date is { d: "2026-12-11" } so the spreadsheet can make it a real date.
+// A delivery's is the day typed on the order; with none typed, the day the
+// carrier's schedule gives it (expected_on, migration 88).
 //
 // The collection, when there is one, is the first row. It is the carrier's
 // own collection job of 4 June 2026 put into these columns: the butcher's
@@ -37,7 +40,7 @@ export const labelId = o => o.carrier_ref || pad4(o.order_no);
 export function manifestRows(m){
   const zone = pc => m.zoneOf(pc) || "";
   const rows = m.deliveries.map(o => ["Delivery", m.farm, m.farm, m.prefix, labelId(o), o.cartons, "", o.to_name, o.to_phone || "",
-    o.customer_email || "", "08:00-18:00", { d: o.deliver_on || m.deliveryOn || "" }, o.ship_type, o.to_street || "", o.to_state || "", o.to_suburb || "",
+    o.customer_email || "", "08:00-18:00", { d: o.deliver_on || o.expected_on || m.deliveryOn || "" }, o.ship_type, o.to_street || "", o.to_state || "", o.to_suburb || "",
     pcCell(o.to_postcode), zone(o.to_postcode), o.ship_instructions || cartonText(o), o.cartons]);
   const c = m.collect;
   if(c && rows.length){

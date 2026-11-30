@@ -344,7 +344,7 @@ function pageDelivery(){
         <td class="m">${boxesOf(o)}</td>
         <td>${esc(o.to_name)}<br><small>${esc(o.to_phone || "")}</small></td>
         <td>${esc(o.to_street || "")}<br><small>${esc([o.to_suburb, o.to_state, o.to_postcode].filter(Boolean).join(" "))}</small></td>
-        <td>${esc(o.zone || "—")}</td><td>${fmtDay(o.deliver_on || h.delivery_on)}</td><td class="num">${o.cartons}</td>
+        <td>${esc(o.zone || "—")}</td><td>${fmtDay(o.deliver_on || o.expected_on || h.delivery_on)}${!o.deliver_on && o.expected_on ? "<br><small>expected</small>" : ""}</td><td class="num">${o.cartons}</td>
         <td>${esc(o.ship_instructions || "")}</td></tr>`).join("")}</tbody>
       <tfoot><tr><td colspan="6">${n(rows.length, "delivery", "deliveries")}</td><td class="num">${cartons}</td><td></td></tr></tfoot></table></div>
       <p class="noprint" style="margin:14px 0 0"><button type="button" class="ghost" data-dl="xlsx">Download manifest (.xlsx)</button>

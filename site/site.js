@@ -948,6 +948,11 @@
       const h = res.harvest || null;
       if (p.fulfilment === "delivery") {
         const fee = " The delivery fee depends on where you are and is confirmed on your invoice.";
+        // The carrier's first run to their address once deliveries start (migration 88),
+        // as the email says it. A place off the carrier's schedule has none.
+        if (res.expected_on) {
+          return "Delivery: expected " + fmtDate(res.expected_on) + ". We’ll let you know if the carrier’s schedule changes that." + fee;
+        }
         if (h && (h.delivery_on || h.interstate_on)) {
           return (h.delivery_on ? "Delivery: from " + fmtDate(h.delivery_on) + " (the day depends on your area)." : "") +
             (h.interstate_on ? " Interstate deliveries: from " + fmtDate(h.interstate_on) + "." : "") + fee;

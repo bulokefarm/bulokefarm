@@ -26,7 +26,7 @@ Live at **https://admin.bulokefarm.com.au**
 | `public/reports.html` | `/reports` | Laptop. LPA records, shed work, joining register. Printable, editable, with change history. |
 | `public/stock.html` | `/stock` | Laptop. Livestock trading account by financial year, for tax. |
 | `public/map.html` | `/map` | Laptop. Tracing paddock boundaries on satellite imagery, and spraying. |
-| `public/sales.html` | `/sales` | Laptop. Customers, orders, payments, invoices, harvests, the carrier's manifest and labels, products. |
+| `public/sales.html` | `/sales` | Laptop. Customers, orders, payments, invoices, harvests, the carrier's manifest and labels, the carrier's schedule, products. |
 | `public/butcher.html` | `/butcher` | The butcher's login. Summary, customer list and a cut sheet per box, for printing, each changeable for its order; the deliveries, the carrier's manifest and the shipping labels. |
 | `site/` | `www.bulokefarm.com.au` | The public website: what we sell, the farm, and the order form. A second Pages project. |
 
@@ -320,6 +320,21 @@ address, is that address copied onto the order. The rule lives in
 `v_order` and again in `butcher_sheet()` for the labels: change one,
 change the other. An invoice is billed to the customer's own address
 and shipped to wherever the order was going when it was raised.
+
+**A delivery is expected on the carrier's next run.** The carrier's
+schedule (`delivery_zone`: every suburb it goes to and the days it is
+there) is in **Sales → Carrier schedule**, to search. From it
+`expected_delivery_on()` works out a delivery's day: the first run to
+the suburb on or after the day the harvest's deliveries start, which is
+its interstate day for a place on the National schedule. `v_order` has
+it as `expected_on`. A day typed on the order ("Deliver on") overrules
+it; with none typed, the expected day is what the manifest carries,
+what the butcher's delivery list shows and what the customer is told
+("Delivery: expected Tuesday 8 December 2026"), on the website's
+thank-you page and in the confirmation alike. A place the schedule does
+not have gets no expected day and the harvest's "from" dates as before.
+It does not move with the calendar: change the harvest's days, or type
+a day on the order.
 
 **A harvest is what orders are placed against.** One kill: its dates,
 its butcher, what it should yield. *Open* shows its dates on the website
@@ -627,7 +642,7 @@ Every table but `heartbeat`, `user_pref` and `farm_user` carries
 | `v_record_history` | Change log in plain language |
 | `v_me` | The signed-in login on its farm: role, active, and the farm's name and mark |
 | `v_farm_public` | Farm names and marks by hostname, for the login screen. Readable by anon, by design |
-| `v_order` | An order with its sums: goods, GST, total, paid, owing, kilos, cartons, who it goes to |
+| `v_order` | An order with its sums: goods, GST, total, paid, owing, kilos, cartons, who it goes to, and the day the carrier's schedule gives a delivery |
 | `v_harvest` | A harvest with what is sold out of it, what is left, and what it cost |
 | `v_customer` | Customers with order count, last order, spent and owing, and their delivery address |
 | `v_invoice` | An invoice with subtotal, shipping, GST, paid, due, and the BAS split |
@@ -764,6 +779,7 @@ rebuild, so anything depending on imported records has to be a seed.
 | 85 | The order confirmation in the farm's own look: `mail_card()` is the frame the mailing-list email has (logo, heading, the words, a dark footer with the farm's name, phone, email and website; no street address and no unsubscribe link). `queue_order_mail()` replaced whole to put the customer's email in it, with the order as rows, what happens next as numbered steps, and "Delivering to" and "Your note" as panels. The words and the text part are unchanged; the notice to the farm keeps the plain frame |
 | 86 | The invoice email in the same look. `mail_invoice()` replaced whole to put its HTML in `mail_card()`: "Tax Invoice 12" as the heading with what to pay and by when under it, then the message typed in Sales, the date, due date and order, who it is to, the lines, the totals and the payment details as a panel. The farm's street address and ABN are the last lines of the invoice itself, because the card's footer has neither. The subject and the text part are unchanged |
 | 87 | A customer's delivery address: `customer.delivery_name`, `_phone`, `_street`, `_suburb`, `_state`, `_postcode`, for someone whose deliveries go somewhere other than their own address. A delivery goes to what is typed on the order, else to the customer's delivery address, else to their own; a pick-up and an order from the website are as they were. `v_order` (same columns) and `butcher_sheet()` replaced whole to follow that rule, and `v_customer` gains the new columns at the end. Nothing changes for a customer who has none |
+| 88 | When a delivery is expected. `expected_delivery_on()` is the carrier's first run to a suburb on or after the day a harvest's deliveries start (its interstate day for the National schedule), from `delivery_zone`; `v_order` gains `expected_on` at the end. `queue_order_mail()`, `place_order()` and `butcher_delivery()` replaced whole to use it: the confirmation and the website's thank-you page say "Delivery: expected …" where they said "from" the harvest's dates, and the manifest and the butcher's list carry that day when none is typed on the order. **Sales → Carrier schedule** lists the schedule to search |
 
 ### Seeds
 

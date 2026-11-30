@@ -411,7 +411,7 @@ function editSheet(sheet, title, onSave, canClear){
 
 // ── tabs ────────────────────────────────────────────────────────
 const TABS = [["orders", "Orders"], ["harvests", "Harvests"], ["customers", "Customers"], ["mailing", "Mailing list"], ["invoices", "Invoices"],
-              ["delivery", "Delivery"], ["products", "Products"], ["settings", "Settings"]];
+              ["delivery", "Delivery"], ["schedule", "Carrier schedule"], ["products", "Products"], ["settings", "Settings"]];
 function paintTabs(){
   const fresh = S.orders.filter(o => o.status === "new").length;
   $("#tabs").innerHTML = TABS.map(([k, label]) => `<button data-tab="${k}" aria-current="${S.tab === k || (k === "invoices" && S.tab === "invoice")}">${label}${
@@ -435,7 +435,7 @@ function render(){
   document.body.classList.toggle("printing-inv", S.tab === "invoice");
   paintTabs();
   const view = { orders: viewOrders, harvests: viewHarvests, customers: viewCustomers, mailing: viewMailing, invoices: viewInvoices,
-                 invoice: viewInvoice, delivery: viewDelivery, products: viewProducts, settings: viewSettings }[S.tab] || viewOrders;
+                 invoice: viewInvoice, delivery: viewDelivery, schedule: viewSchedule, products: viewProducts, settings: viewSettings }[S.tab] || viewOrders;
   safe(view)();
 }
 
@@ -569,7 +569,7 @@ function viewOrders(){
       <td class="num">${kg(o.actual_kg ?? o.kg)}</td>
       <td class="num">${money(o.total_cents)}</td><td class="num">${o.paid_cents ? money(o.paid_cents) : "—"}</td>
       <td class="num ${o.due_cents > 0 ? "flag" : ""}">${o.due_cents ? money(o.due_cents) : "—"}</td>
-      <td>${esc(FUL[o.fulfilment])}${o.fulfilment === "delivery" ? `<br><small>${esc([o.to_suburb, o.to_state].filter(Boolean).join(" "))}${o.deliver_on ? " · " + fmt(o.deliver_on) : ""}</small>` : ""}</td>
+      <td>${esc(FUL[o.fulfilment])}${o.fulfilment === "delivery" ? `<br><small>${esc([o.to_suburb, o.to_state].filter(Boolean).join(" "))}${o.deliver_on ? " · " + fmt(o.deliver_on) : o.expected_on ? " · exp. " + fmt(o.expected_on) : ""}</small>` : ""}</td>
       <td><span class="tag ${o.status}">${o.status}</span></td>
       <td class="m">${esc(o.invoices || "")}</td></tr>`).join("") +
     `</tbody><tfoot><tr><td colspan="3">${live.length} order${live.length === 1 ? "" : "s"}</td><td class="num">${kg(sum("kg"))}</td>
@@ -743,14 +743,34 @@ function syncShip(){
   put("ship_street", ph.street); put("ship_suburb", ph.suburb); put("ship_state", ph.state); put("ship_postcode", ph.postcode);
   box.querySelector("#shipstreetlab").textContent = typed ? "Street" : "Street — blank uses the address chosen above";
 }
+// The carrier's zone and days for where the order is going, and the day its
+// schedule gives a delivery on this harvest (migration 88). The database works
+// that day out, here as for a saved order, so this says what the manifest and
+// the customer's confirmation will. Answers are kept: typing asks once a place.
+const EXPECT = new Map();
+async function expectedOn(pc, suburb, h){
+  if(!h?.delivery_on) return null;
+  const key = [pc, (suburb || "").trim().toLowerCase(), h.delivery_on, h.interstate_on || ""].join("|");
+  if(!EXPECT.has(key)) EXPECT.set(key, await q(db.rpc("expected_delivery_on", { p_farm: ME.farm_id, p_postcode: pc, p_suburb: suburb || "",
+    p_from: h.delivery_on, p_interstate_from: h.interstate_on || null })));
+  return EXPECT.get(key);
+}
 async function zoneHint(pc){
   const el = ED?.d.querySelector("#zonehint"); if(!el) return;
-  if(!/^\d{4}$/.test(pc || "")){ el.textContent = "Enter a postcode to see the carrier's zone and days."; return; }
-  try { await zones([pc]); } catch(e){ return; }
-  const z = ZONES.get(pc), el2 = ED?.d.querySelector("#zonehint"); if(!el2) return;
-  el2.innerHTML = !z ? `<span class="flag">${esc(pc)} is not on the carrier's schedule.</span>`
+  if(!/^\d{4}$/.test(pc || "")){ el.textContent = "Enter a postcode to see the carrier's zone, its days and the expected delivery day."; return; }
+  const cust = () => S.customers.find(x => x.id === ED.o.customer_id) || {};
+  const h = harvestOf(ED.o.harvest_id), suburb = ED.o.ship_street ? ED.o.ship_suburb : shipFall(cust()).suburb;
+  let exp = null;
+  try { await zones([pc]); exp = await expectedOn(pc, suburb, h); } catch(e){ console.warn("zone hint", e); }
+  const el2 = ED?.d.querySelector("#zonehint"); if(!el2 || shipPc(ED.o, cust()) !== pc) return;     // closed, or typed past it
+  const z = ZONES.get(pc), o = ED.o;
+  el2.innerHTML = !z ? `<span class="flag">${esc(pc)} is not on the carrier's schedule, so there is no expected day: set “Deliver on” once it is arranged.</span>`
     : `${esc(pc)} is <b>${esc(z.zone)}</b> — delivered ${esc(zoneDays(z))}.` +
-      (runsOn(z, ED.o.deliver_on) ? "" : ` <span class="flag">${fmtDay(ED.o.deliver_on)} is not one of those days.</span>`);
+      (exp ? ` Expected <b>${fmtDay(exp)}</b>${o.deliver_on ? (o.deliver_on === exp ? "" : `; this order says ${fmtDay(o.deliver_on)}`)
+                                                             : `: with “Deliver on” left blank, that is the day on the manifest and in the customer's confirmation`}.`
+           : !h ? " Not on a harvest yet, so there is no expected day."
+           : !h.delivery_on ? ` ${esc(h.code)} has no delivery day yet, so there is no expected day.` : "") +
+      (runsOn(z, o.deliver_on) ? "" : ` <span class="flag">${fmtDay(o.deliver_on)} is not one of those days.</span>`);
 }
 
 function paintLines(){
@@ -851,6 +871,9 @@ function onOrderInput(e){
 async function onOrderChange(e){
   const t = e.target;
   if(t.dataset.o === "fulfilment"){ paintShip(); paintTotals(); }
+  // The expected day moves with the harvest and with the suburb.
+  if((t.dataset.o === "harvest_id" || t.dataset.o === "ship_suburb") && ED.o.fulfilment === "delivery")
+    zoneHint(shipPc(ED.o, S.customers.find(x => x.id === ED.o.customer_id) || {}));
   if(t.id === "shipsel"){
     // Their delivery address is a blank order; so is their own, for someone
     // with no delivery address. Their own for someone who has one is copied on.
@@ -943,7 +966,7 @@ async function onOrderClick(e){
   if(a.act === "msg"){
     const v = S.orders.find(x => x.id === o.id), h = harvestOf(o.harvest_id), first = (v?.customer_name || "").split(" ")[0];
     const txt = o.fulfilment === "delivery"
-      ? `Hi ${first}, your Buloke Farm order ${v.ref} (${v.items}) is booked for delivery on ${fmtDay(o.deliver_on || h?.delivery_on)}. If you can't accept the delivery, please send us an alternate delivery address and contact number. If you have any concerns with the day please let us know asap.`
+      ? `Hi ${first}, your Buloke Farm order ${v.ref} (${v.items}) is booked for delivery on ${fmtDay(o.deliver_on || v.expected_on || h?.delivery_on)}. If you can't accept the delivery, please send us an alternate delivery address and contact number. If you have any concerns with the day please let us know asap.`
       : `Hi ${first}, your Buloke Farm order ${v.ref} (${v.items}) will be ready for pick-up${o.fulfilment === "pickup_butcher" && h?.pickup_place ? " from " + h.pickup_place : ""} on ${fmtDay(h?.pickup_on)}. If you can't pick up your pack please let us know asap.`;
     await navigator.clipboard.writeText(txt); el.textContent = "Copied";
   }
@@ -1615,6 +1638,73 @@ function editInvoice(){
   }));
 }
 
+// ── the carrier's schedule ──────────────────────────────────────
+// Every suburb the carrier goes to and the days it is there
+// (delivery_zone, since migration 70): what an order's expected day is
+// worked out from (88). Read whole, once: a couple of thousand rows, and
+// the API hands over a thousand at a time.
+const SCHED = { rows: null, q: "", zone: "", region: "", day: "" };
+async function loadSchedule(){
+  const all = [];
+  for(let from = 0; ; from += 1000){
+    const part = await q(db.from("delivery_zone").select("carrier,region,postcode,suburb,zone,mon,tue,wed,thu,fri,sat")
+                           .order("postcode").order("suburb").order("id").range(from, from + 999));
+    all.push(...part);
+    if(part.length < 1000) break;
+  }
+  SCHED.rows = all;
+}
+// The working-out expected_delivery_on() does in the database, for one row
+// of the schedule: its first run on or after the day the harvest's deliveries
+// start (the interstate day for the National schedule). Here only to answer
+// "when would it get to …"; an order's own day comes from the database.
+const firstRun = (z, h) => {
+  const from = z.region === "National" ? (h?.interstate_on || h?.delivery_on) : h?.delivery_on;
+  if(!from) return null;
+  for(let n = 0; n < 7; n++){
+    const d = new Date(from + "T00:00:00"); d.setDate(d.getDate() + n);
+    if(z[DAYK[d.getDay()]]) return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+  }
+  return null;
+};
+const SCHED_MAX = 400;
+async function viewSchedule(){
+  if(!SCHED.rows){ $("#out").innerHTML = `<p class="none">Reading the carrier's schedule…</p>`; await loadSchedule(); if(S.tab !== "schedule") return; }
+  const all = SCHED.rows, zonesIn = [...new Set(all.map(r => r.zone))].sort(), regions = [...new Set(all.map(r => r.region))].sort();
+  const carriers = [...new Set(all.map(r => r.carrier))].join(", ");
+  // The harvest whose dates the "first run" column is counted from: the one picked, else the next one with a delivery day.
+  const h = harvestOf(S.harvest) || [...S.harvests].reverse().find(x => x.delivery_on && x.status !== "done") || S.harvests.find(x => x.delivery_on) || null;
+  const days = DAYK.slice(1), DAYNAME = { mon: "Monday", tue: "Tuesday", wed: "Wednesday", thu: "Thursday", fri: "Friday", sat: "Saturday" };
+  $("#out").innerHTML = !all.length ? `<p class="none">No carrier schedule has been loaded for this farm.</p>` : `
+    <div class="controls noprint"><label class="grow">Find<input id="zq" type="search" value="${esc(SCHED.q)}" placeholder="Suburb, postcode or zone"></label>
+      <label>Zone<select id="zzone"><option value="">All zones</option>${zonesIn.map(z => `<option ${SCHED.zone === z ? "selected" : ""}>${esc(z)}</option>`).join("")}</select></label>
+      <label>Schedule<select id="zregion"><option value="">Both</option>${regions.map(r => `<option ${SCHED.region === r ? "selected" : ""}>${esc(r)}</option>`).join("")}</select></label>
+      <label>Runs on<select id="zday"><option value="">Any day</option>${days.map(d => `<option value="${d}" ${SCHED.day === d ? "selected" : ""}>${DAYNAME[d]}</option>`).join("")}</select></label></div>
+    <div class="controls noprint"><label class="grow">First run counted from${harvestChips(false)}</label></div>
+    <p class="lede" style="max-width:900px">Where ${esc(carriers)} delivers and on which days: ${all.length.toLocaleString("en-AU")} suburbs in ${new Set(all.map(r => r.postcode)).size} postcodes.
+      An order's expected delivery day is the first run to its suburb on or after the day its harvest's deliveries start
+      ${h ? `— for ${esc(h.code)}, ${fmtDay(h.delivery_on)}${h.interstate_on ? `, and ${fmtDay(h.interstate_on)} for the National schedule` : ""}` : ""}.
+      Change those days on the harvest; type “Deliver on” on an order to overrule its expected day.</p>
+    <div style="overflow-x:auto"><table id="ztab"></table></div>`;
+  const paint = () => {
+    const term = SCHED.q.trim().toLowerCase();
+    const rows = all.filter(r => (!SCHED.zone || r.zone === SCHED.zone) && (!SCHED.region || r.region === SCHED.region) && (!SCHED.day || r[SCHED.day]) &&
+      (!term || (r.suburb + " " + r.postcode + " " + r.zone).toLowerCase().includes(term)));
+    $("#ztab").innerHTML = `<thead><tr><th>Postcode</th><th>Suburb</th><th>Zone</th><th>Schedule</th>${days.map(d => `<th style="text-align:center">${d[0].toUpperCase() + d.slice(1)}</th>`).join("")}
+        <th>${h ? "First run · " + esc(h.code) : "First run"}</th></tr></thead><tbody>` +
+      (rows.length ? rows.slice(0, SCHED_MAX).map(r => `<tr><td class="m">${esc(r.postcode)}</td><td>${esc(r.suburb)}</td><td>${esc(r.zone)}</td><td>${esc(r.region)}</td>
+        ${days.map(d => `<td style="text-align:center">${r[d] ? "✓" : ""}</td>`).join("")}<td class="m">${h ? fmtDay(firstRun(r, h)) : "—"}</td></tr>`).join("")
+        : `<tr><td colspan="${5 + days.length}" class="none">Nothing on the schedule matches that. The carrier does not go there, or it is spelt differently.</td></tr>`) +
+      `</tbody><tfoot><tr><td colspan="${5 + days.length}">${rows.length > SCHED_MAX ? `The first ${SCHED_MAX} of ${rows.length.toLocaleString("en-AU")} — narrow the search to see the rest` : `${rows.length.toLocaleString("en-AU")} suburb${rows.length === 1 ? "" : "s"}`}</td></tr></tfoot>`;
+  };
+  if(!all.length) return;
+  paint();
+  $("#zq").oninput = e => { SCHED.q = e.target.value; paint(); };
+  $("#zzone").onchange = e => { SCHED.zone = e.target.value; paint(); };
+  $("#zregion").onchange = e => { SCHED.region = e.target.value; paint(); };
+  $("#zday").onchange = e => { SCHED.day = e.target.value; paint(); };
+}
+
 // ── delivery ────────────────────────────────────────────────────
 // The manifest itself is made in /carrier.js, so the butcher downloads the same file.
 const deliveries = () => S.orders.filter(o => o.fulfilment === "delivery" && o.status !== "cancelled" && (harvestOf(S.harvest) ? o.harvest_id === S.harvest : true))
@@ -1664,14 +1754,15 @@ async function viewDelivery(){
   const h = harvestOf(S.harvest), rows = deliveries(), c = collectFrom(), gaps = collectGaps(c);
   await Promise.all([zones([...rows.map(o => o.to_postcode), c.postcode]), loadLabels()]);
   const cartons = rows.reduce((a, o) => a + o.cartons, 0);
-  const probs = o => { const z = ZONES.get(o.to_postcode), d = o.deliver_on || h?.delivery_on, out = [];
+  // The day a delivery goes on the manifest: typed on the order, else the one the schedule gives it (88).
+  const probs = o => { const z = ZONES.get(o.to_postcode), d = o.deliver_on || o.expected_on || h?.delivery_on, out = [];
     if(!o.to_street || !o.to_suburb || !o.to_postcode) out.push("address incomplete"); if(!o.to_phone) out.push("no phone");
     if(o.to_postcode && !z) out.push("postcode not on the schedule"); if(!d) out.push("no date"); else if(!runsOn(z, d)) out.push(fmtDay(d).slice(0, 3) + " is not a run day");
     if(!o.cartons) out.push("no cartons"); return out; };
   const bad = rows.filter(o => probs(o).length).length;
   $("#out").innerHTML = `<div class="controls noprint"><label class="grow">Harvest${harvestChips(false)}</label>
       <label>Look up a postcode<input id="pcq" inputmode="numeric" maxlength="4" style="width:130px" placeholder="3934"></label><div id="pcr" style="font-size:13px;min-width:200px;padding-bottom:8px"></div></div>
-    <p class="lede">Deliveries on ${h ? esc(h.code) : "every harvest"} for ${esc(S.biz?.order_prefix || "BF")}. Check the dates against the carrier's days, download the manifest, import it under Jobs in Detrack, then paste the Detrack numbers and tracking links back here and add the labels it makes.
+    <p class="lede">Deliveries on ${h ? esc(h.code) : "every harvest"} for ${esc(S.biz?.order_prefix || "BF")}. A delivery with no day typed goes on the manifest on the day the <a href="#schedule">carrier's schedule</a> gives it, shown as “expected”; type a day to overrule it. Check the dates, download the manifest, import it under Jobs in Detrack, then paste the Detrack numbers and tracking links back here and add the labels it makes.
       ${h ? (h.butcher_released_at ? "The butcher sees this list, the manifest and the labels on their sheets." : "The butcher will see this list, the manifest and the labels once this harvest's sheets are released to them.") : ""}</p>
     ${bad ? `<p class="gap"><b>${bad} deliver${bad === 1 ? "y needs" : "ies need"} attention</b> before the manifest is right — see the notes in red.</p>` : ""}` +
     (rows.length ? `<div style="overflow-x:auto"><table class="lines"><thead><tr><th>ID</th><th>To</th><th>Address</th><th>Zone · days</th><th>Deliver on</th><th class="num">Cartons</th>
@@ -1681,7 +1772,7 @@ async function viewDelivery(){
         <td>${esc(o.to_name)}<br><small>${esc(o.to_phone || "")}</small></td>
         <td>${esc(o.to_street || "")}<br><small>${esc([o.to_suburb, o.to_state, o.to_postcode].filter(Boolean).join(" "))}</small>${p.length ? `<br><small class="flag">${esc(p.join(" · "))}</small>` : ""}</td>
         <td>${z ? esc(z.zone) + `<br><small>${esc(zoneDays(z))}</small>` : "—"}</td>
-        <td><input type="date" data-id="${o.id}" data-f="deliver_on" value="${esc(o.deliver_on || "")}" ${CAN_WRITE ? "" : "disabled"} style="width:150px"></td>
+        <td><input type="date" data-id="${o.id}" data-f="deliver_on" value="${esc(o.deliver_on || "")}" ${CAN_WRITE ? "" : "disabled"} style="width:150px">${!o.deliver_on && o.expected_on ? `<small style="display:block;margin-top:3px">expected ${esc(fmtDay(o.expected_on))}</small>` : ""}</td>
         <td class="num">${o.cartons}</td>
         <td><input data-id="${o.id}" data-f="ship_instructions" value="${esc(o.ship_instructions || "")}" placeholder="${esc(cartonText(o))}" ${CAN_WRITE ? "" : "disabled"}></td>
         <td><input data-id="${o.id}" data-f="carrier_no" value="${esc(o.carrier_no || "")}" placeholder="DET…" ${CAN_WRITE ? "" : "disabled"} style="width:140px"></td>
