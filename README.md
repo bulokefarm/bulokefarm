@@ -308,6 +308,24 @@ customer who moves, or a price that changes, must not rewrite an invoice
 already sent. Numbers are handed out per farm by trigger, starting from
 `farm_business.first_invoice_no`; a void invoice keeps its number.
 
+**One invoice an order, and it asks for what is due at that stage.** An
+order is paid for in steps: a deposit when it is taken, the rest once it
+is packed and weighed, the delivery once the carrier has said what it
+costs. Until its order's status is "complete" an invoice asks for the
+deposit and shows the rest as owing later; after that it asks for
+everything outstanding. A delivery whose invoice has no shipping line
+says delivery is still to be added. `v_invoice` works all of that out
+from the order as it is today (`stage`, `due_now_cents`,
+`due_later_cents`, `delivery_pending`), so marking an order complete
+changes what its invoice asks for with nothing pressed. Its lines are
+still a copy: when the weights or the delivery fee go on the order,
+**Update invoice** on the order (or **Update from order** on the
+invoice) copies them across again, and the invoice says so while it is
+behind. `issue_invoice()` does both jobs: an order with no invoice gets
+one, an order with one has it brought up to date, same number. What each
+customer was actually sent is in `mail`, word for word. To have a second
+invoice for an order, void the first.
+
 **A delivery goes to the first address it finds.** What is typed on the
 order; with nothing typed, the customer's delivery address
 (`customer.delivery_*`, the second section of a customer in **Sales**)
@@ -780,6 +798,7 @@ rebuild, so anything depending on imported records has to be a seed.
 | 86 | The invoice email in the same look. `mail_invoice()` replaced whole to put its HTML in `mail_card()`: "Tax Invoice 12" as the heading with what to pay and by when under it, then the message typed in Sales, the date, due date and order, who it is to, the lines, the totals and the payment details as a panel. The farm's street address and ABN are the last lines of the invoice itself, because the card's footer has neither. The subject and the text part are unchanged |
 | 87 | A customer's delivery address: `customer.delivery_name`, `_phone`, `_street`, `_suburb`, `_state`, `_postcode`, for someone whose deliveries go somewhere other than their own address. A delivery goes to what is typed on the order, else to the customer's delivery address, else to their own; a pick-up and an order from the website are as they were. `v_order` (same columns) and `butcher_sheet()` replaced whole to follow that rule, and `v_customer` gains the new columns at the end. Nothing changes for a customer who has none |
 | 88 | When a delivery is expected. `expected_delivery_on()` is the carrier's first run to a suburb on or after the day a harvest's deliveries start (its interstate day for the National schedule), from `delivery_zone`; `v_order` gains `expected_on` at the end. `queue_order_mail()`, `place_order()` and `butcher_delivery()` replaced whole to use it: the confirmation and the website's thank-you page say "Delivery: expected …" where they said "from" the harvest's dates, and the manifest and the butcher's list carry that day when none is typed on the order. **Sales → Carrier schedule** lists the schedule to search |
+| 89 | One invoice an order, in stages. `v_invoice` gains `order_status`, `stage`, `deposit_cents`, `due_now_cents`, `due_later_cents` and `delivery_pending`: an invoice asks for the deposit until its order is marked complete and for everything outstanding after that, and says when a delivery is still to be added. `issue_invoice()` replaced whole: an order that has an invoice has it brought up to date from the order (same number) instead of getting another. `mail_invoice()` replaced whole to ask for what the invoice asks for. The invoice in Sales is in the farm's green |
 
 ### Seeds
 

@@ -10,7 +10,7 @@
 :root{
   --paper:#F2F2EE;--card:#FFF;--ink:#16150F;--ink2:#5A574E;--rule:#D9D6CC;
   --accent:#12564F;--accent-soft:#E2EDEA;--danger:#8C2F2A;--warn:#8F5A0C;--warn-soft:#FCF3E3;
-  --inv:#4F8FBA;--inv-soft:#DCE8F0;
+  --inv:#1D5C33;--inv-soft:#E4EFE6;
   --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
   --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
 }
@@ -72,7 +72,7 @@ tr.off td{color:var(--ink2);text-decoration:line-through}
 tfoot td{font-weight:700;border-top:2px solid var(--ink);border-bottom:0}
 .tag{display:inline-block;border-radius:4px;padding:1px 7px;font-size:11px;font-weight:700;background:var(--paper);color:var(--ink2);white-space:nowrap}
 .tag.new{background:#F7E4E2;color:var(--danger)} .tag.confirmed{background:var(--accent-soft);color:var(--accent)}
-.tag.packed{background:var(--inv-soft);color:#2C5F86} .tag.complete{background:#E6E6E0;color:var(--ink2)}
+.tag.packed{background:#DCE8F0;color:#2C5F86} .tag.complete{background:#E6E6E0;color:var(--ink2)}
 .tag.open{background:var(--accent-soft);color:var(--accent)} .tag.warn{background:var(--warn-soft);color:var(--warn)}
 .flag{color:var(--danger);font-weight:700}
 .none{color:var(--ink2);font-style:italic;padding:14px 8px}
@@ -123,7 +123,8 @@ dialog.dlg::backdrop{background:rgba(22,21,15,.45)}
 .inv .who .addr{flex:1;white-space:pre-line}
 .inv .lab{font-size:11px;font-weight:700;letter-spacing:.03em;text-transform:uppercase;display:block;margin-bottom:2px}
 .inv .boxes{display:flex;margin-left:auto}
-.inv .boxes div{background:var(--inv-soft);color:var(--inv);text-align:center;padding:26px 22px;min-width:118px}
+.inv .boxes div{background:var(--inv-soft);color:var(--inv);text-align:center;padding:26px 22px;min-width:118px;
+  -webkit-print-color-adjust:exact;print-color-adjust:exact}   /* white on green must not print as white on white */
 .inv .boxes div.pay{background:var(--inv);color:#fff}
 .inv .boxes b{display:block;font-weight:600}
 .inv .ship{display:flex;gap:20px;margin:26px 0 18px}.inv .ship div{flex:1}
@@ -139,6 +140,8 @@ dialog.dlg::backdrop{background:rgba(22,21,15,.45)}
 .inv .sums .due{border-top:1px solid var(--rule);border-bottom:1px solid var(--ink2);margin-top:14px;padding:8px 0 10px;align-items:baseline}
 .inv .sums .due span:last-child{color:var(--inv);font-size:20px}
 .inv .thanks{text-align:right;color:var(--inv);margin:10px 0 0}
+.inv .sums .later{padding-top:6px}
+.inv .more{margin:10px 0 0;font-size:12.5px;color:var(--ink2);text-align:right;line-height:1.45}
 .inv .bas{margin-top:26px}.inv .bas h4{font-weight:400;font-size:14px;margin:0 0 6px;text-transform:uppercase}
 .inv .void{color:var(--danger);font-weight:700;font-size:20px;border:3px solid var(--danger);display:inline-block;padding:2px 12px;transform:rotate(-6deg)}
 
@@ -617,7 +620,7 @@ async function editOrder(id, preset){
       ${id ? `<button class="ghost small" data-act="msg" title="Copy a pick-up or delivery message for this customer">Copy message</button>` : ""}</div>
     <div class="dbody" id="ob"></div>
     <div class="dfoot"><div class="left">${id && OWNER ? `<button class="danger" data-act="delorder">Delete</button>` : ""}
-      ${id && CAN_WRITE ? `<button class="ghost" data-act="invoice">Raise invoice</button>
+      ${id && CAN_WRITE ? `<button class="ghost" data-act="invoice" title="An order has one invoice. Once raised, this brings it up to date with the order.">${invs.some(i => !i.void) ? "Update invoice" : "Raise invoice"}</button>
         <button class="ghost" data-act="mailorder" title="Email the customer what they ordered and what happens next">Email confirmation</button>` : ""}</div>
       <button class="ghost" data-act="close">Close</button>${CAN_WRITE ? `<button data-act="save">Save</button>` : ""}</div>`, true);
   ED.d = d;
@@ -942,7 +945,9 @@ async function onOrderClick(e){
   }
   if(a.act === "invoice"){
     if(!(await saveOrder())) return;
-    if(ED.invs.some(i => !i.void) && !confirm("This order already has an invoice. Raise another?")) return;
+    // One invoice an order (migration 89): raising again brings the one it has up to date.
+    const has = ED.invs.filter(i => !i.void).sort((x, y) => y.invoice_no - x.invoice_no)[0];
+    if(has && !confirm(`Bring invoice ${has.invoice_no} up to date with its order? Its lines and where it is going become the order’s as it stands now. Its number, its dates, who it is billed to and its note stay.`)) return;
     const iid = await q(db.rpc("issue_invoice", { p_order: o.id }));
     await reload("invoices", "orders"); d.close(); openInvoice(iid);
   }
@@ -1513,13 +1518,13 @@ function viewHarvests(){
 
 // ── invoices ────────────────────────────────────────────────────
 function viewInvoices(){
-  $("#out").innerHTML = `<div class="controls noprint"><p class="lede grow" style="margin:0">Raise an invoice from its order. What has been paid is what has been recorded against the order.</p>
+  $("#out").innerHTML = `<div class="controls noprint"><p class="lede grow" style="margin:0">Raise an invoice from its order. An order has one invoice, which asks for the deposit until the order is marked complete and for everything owing after that; bring it up to date from the order when the weights or the delivery fee go in. What has been paid is what has been recorded against the order.</p>
       <button class="ghost" data-act="print">Print list</button></div>` +
     (S.invoices.length ? `<table><thead><tr><th>Invoice</th><th>Date</th><th>Customer</th><th>Order</th><th class="num">Total</th><th class="num">GST</th>
         <th class="num">Paid</th><th class="num">Due</th><th>Due date</th><th>Sent</th></tr></thead><tbody>` +
       S.invoices.map(i => `<tr class="open-row ${i.void ? "off" : ""}" data-act="inv" data-id="${i.id}"><td class="m">${i.invoice_no}</td><td class="m">${fmt(i.issued_on)}</td>
         <td>${esc(i.customer_name)}</td><td class="m">${esc(i.order_ref)}</td><td class="num">${money(i.total_cents)}</td><td class="num">${money(i.gst_cents)}</td>
-        <td class="num">${money(i.paid_cents)}</td><td class="num ${i.due_cents > 0 && !i.void ? "flag" : ""}">${money(i.due_cents)}</td>
+        <td class="num">${money(i.paid_cents)}</td><td class="num ${i.due_cents > 0 && !i.void ? "flag" : ""}">${money(i.due_cents)}${i.stage === "deposit" && !i.void && i.due_cents > 0 ? `<br><small>${i.due_now_cents > 0 ? money(i.due_now_cents) + " deposit now" : "deposit paid"}</small>` : ""}</td>
         <td class="m">${fmt(i.due_on)}</td><td class="m">${i.void ? "void" : i.sent_on ? fmt(i.sent_on) : "—"}</td></tr>`).join("") + `</tbody></table>`
      : `<p class="none">No invoices yet. Open an order and choose “Raise invoice”.</p>`);
 }
@@ -1534,14 +1539,28 @@ function viewInvoice(){
   const { inv, lines } = INV, b = S.biz || {};
   const amt = l => Math.round(l.qty * l.rate_cents);
   const goods = lines.filter(l => !l.shipping);
+  // Where it is up to (migration 89). Until its order is marked complete an invoice asks for the
+  // deposit and shows the rest as owing later; after that it asks for everything outstanding.
+  const dep = inv.stage === "deposit", now = dep ? inv.due_now_cents : inv.due_cents;
+  const more = [dep ? "The balance is invoiced once your order is packed and weighed." : "",
+                inv.delivery_pending ? "Delivery will be added once the delivery company confirms the cost." : ""].filter(Boolean);
+  // An invoice is a copy of its order. When the order has moved on, say so.
+  const ord = S.orders.find(o => o.id === inv.order_id), behind = ord && !inv.void && ord.total_cents !== inv.total_cents;
   $("#out").innerHTML = `<div class="controls noprint">
       <button class="ghost" data-act="backinv">← Invoices</button><span class="grow"></span>
+      ${CAN_WRITE && !inv.void ? `<button class="ghost" data-act="syncinv" title="Copy the order’s lines, delivery fee and delivery address onto this invoice again">Update from order</button>` : ""}
       ${CAN_WRITE && !inv.void ? `<button class="ghost" data-act="editinv">Edit</button>` : ""}
       ${CAN_WRITE && !inv.void && !inv.sent_on ? `<button class="ghost" data-act="sentinv">Mark as sent</button>` : ""}
       ${CAN_WRITE && !inv.void ? `<button class="ghost" data-act="mailinv">Email invoice…</button>` : ""}
       ${CAN_WRITE && !inv.void ? `<button class="danger" data-act="voidinv">Void</button>` : ""}
       <button data-act="print">Print / save as PDF</button></div>
     ${mailLines(S.mail.filter(m => m.invoice_id === inv.id))}
+    ${behind ? `<p class="gap noprint"><b>The order has changed since this invoice was last brought up to date.</b> ${esc(ord.ref)} now comes to ${money(ord.total_cents)}; this invoice says ${money(inv.total_cents)}.
+      ${CAN_WRITE ? `Press <b>Update from order</b> before sending it again.` : ""}</p>` : ""}
+    ${!inv.void ? `<p class="lede noprint" style="margin:0 0 4px">${dep
+        ? `${esc(ord?.ref || "The order")} is not marked complete, so this asks for the deposit. Set the order’s status to “complete” once it is packed and weighed and it will ask for everything owing.`
+        : inv.order_status === "complete" ? `${esc(ord?.ref || "The order")} is marked complete, so this asks for everything owing.` : ""}
+      ${inv.delivery_pending ? " It has no delivery charge yet: put the fee on the order, then press Update from order." : ""}</p>` : ""}
     <div class="inv">
       <div class="top"><div class="from"><b>${esc(ME.farm_name)}</b><br>${esc((ME.farm_address || "").replace(/,\s*/, "\n")).replace(/\n/g, "<br>")}
           ${b.phone ? "<br>" + esc(b.phone) : ""}${b.email ? "<br>" + esc(b.email) : ""}${b.website ? "<br>" + esc(b.website) : ""}${b.abn ? "<br>ABN " + esc(b.abn) : ""}</div>
@@ -1550,7 +1569,7 @@ function viewInvoice(){
       <hr>
       <div class="who"><div class="addr"><span class="lab">Invoice to</span>${esc(inv.bill_to)}</div>
         <div class="addr">${inv.ship_to ? `<span class="lab">Ship to</span>${esc(inv.ship_to)}` : ""}</div>
-        <div class="boxes"><div><b>DATE</b>${fmtNum(inv.issued_on)}</div><div class="pay"><b>PLEASE PAY</b>A${money(inv.due_cents)}</div><div><b>DUE DATE</b>${fmtNum(inv.due_on)}</div></div></div>
+        <div class="boxes"><div><b>DATE</b>${fmtNum(inv.issued_on)}</div><div class="pay"><b>${dep ? (now > 0 ? "DEPOSIT DUE" : "DEPOSIT PAID") : "PLEASE PAY"}</b>${dep && now <= 0 ? "Thank you" : "A" + money(now)}</div><div><b>DUE DATE</b>${fmtNum(inv.due_on)}</div></div></div>
       ${inv.ship_on || inv.ship_via || inv.tracking ? `<div class="ship"><div><span class="lab">Ship date</span>${fmtNum(inv.ship_on)}</div>
         <div><span class="lab">Ship via</span>${esc(inv.ship_via || "")}</div><div><span class="lab">Tracking no.</span>${esc(inv.tracking || "")}</div></div>` : `<div style="height:22px"></div>`}
       <table><thead><tr><th>Description</th><th class="num">Qty</th><th class="num">Rate</th><th class="num">GST</th><th class="num">Amount</th></tr></thead><tbody>
@@ -1562,7 +1581,10 @@ function viewInvoice(){
           ${inv.shipping_cents ? `<div><span>Shipping</span><span>${plain(inv.shipping_cents)}</span></div>` : ""}
           <div><span>Total</span><span>${plain(inv.total_cents)}</span></div>
           ${inv.paid_cents ? `<div><span>Paid</span><span>-${plain(Math.min(inv.paid_cents, inv.total_cents))}</span></div>` : ""}
-          <div class="due"><span>Total due</span><span>A${money(inv.due_cents)}</span></div>
+          ${dep ? `${now > 0 ? `<div class="due"><span>Deposit due now</span><span>A${money(now)}</span></div>` : ""}
+                   <div class="${now > 0 ? "later" : "due"}"><span>Balance owing later</span><span>A${money(inv.due_later_cents)}</span></div>`
+                : `<div class="due"><span>Total due</span><span>A${money(inv.due_cents)}</span></div>`}
+          ${more.length ? `<p class="more">${more.map(esc).join("<br>")}</p>` : ""}
           <p class="thanks">THANK YOU.</p></div></div>
       <div class="bas"><h4>BAS summary</h4><table><thead><tr><th class="num" style="width:30%">Rate</th><th class="num">GST</th><th class="num">Net</th></tr></thead><tbody>
         <tr><td class="num">GST @ 0%</td><td class="num">0.00</td><td class="num">${plain(inv.net_free_cents)}</td></tr>
@@ -1573,8 +1595,11 @@ function viewInvoice(){
 // database (mail_invoice), from the invoice as it stands at that moment.
 function mailInvoice(){
   const { inv } = INV, first = (inv.customer_name || "").split(" ")[0];
+  // As mail_invoice() words it when nothing is typed: the deposit while that is what is asked for.
+  const dep = inv.stage === "deposit", by = inv.due_on ? " by " + fmtNum(inv.due_on) : "";
   const msg = `Hi ${first},\n\nThank you for your order. Your invoice is below` +
-    (inv.due_cents > 0 ? ` — ${money(inv.due_cents)} is due${inv.due_on ? " by " + fmtNum(inv.due_on) : ""}.` : ".");
+    (dep ? (inv.due_now_cents > 0 ? ` — the deposit of ${money(inv.due_now_cents)} is due${by}.` : ".")
+         : inv.due_cents > 0 ? ` — ${money(inv.due_cents)} is due${by}.` : ".");
   const d = dialog(`<form method="dialog"><div class="dhead"><h2>Email invoice ${inv.invoice_no}</h2></div><div class="dbody"><div class="grid">
       <label class="wide">To<input name="to" type="email" required value="${esc(inv.customer_email || "")}"></label>
       <label class="wide">Subject<input name="subject" required value="${esc(`Invoice ${inv.invoice_no} from ${ME.farm_name}`)}"></label>
@@ -1929,6 +1954,11 @@ $("#out").addEventListener("click", safe(async e => {
   if(a.act === "inv") openInvoice(a.id);
   if(a.act === "backinv") go("invoices");
   if(a.act === "editinv") editInvoice();
+  if(a.act === "syncinv"){
+    if(!confirm(`Bring invoice ${INV.inv.invoice_no} up to date with its order? Its lines and where it is going become the order’s as it stands now. Its number, its dates, who it is billed to and its note stay.`)) return;
+    const iid = await q(db.rpc("issue_invoice", { p_order: INV.inv.order_id }));
+    await reload("invoices", "orders"); openInvoice(iid);
+  }
   if(a.act === "mailinv") mailInvoice();
   if(a.act === "mailtest"){
     const out = $("#mailtestmsg"); el.disabled = true; out.textContent = "Sending…";
