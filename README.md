@@ -837,6 +837,7 @@ rebuild, so anything depending on imported records has to be a seed.
 | 92 | A margin on delivery, and the carrier's bill: `farm_business.carrier_margin_pct` is added to what the carrier should charge to make the price of a delivery; `harvest.delivery_cost_cents` is the carrier's bill for a harvest's deliveries once it comes, and until then Sales takes the fees less the margin. Two columns, no view changed |
 | 93 | The carrier's note on a suburb: `delivery_zone.note` keeps what the schedule says beside it ("2 day lead time"), shown in Sales wherever the zone is and not calculated with. `v_delivery_postcode` gains `note` at the end |
 | 94 | What the carrier charges zone by zone: `delivery_rate` holds a zone's own home price, business price, charge for each carton over and interstate leg, by the carrier's Zone ID. What a zone does not have is the general figure in `farm_business.carrier_*`. Typed by the owner in **Sales → Carrier schedule**, never in the repo |
+| 95 | Which deliveries are interstate, for the butcher's summary: `butcher_delivery()` says of each delivery whether it is on the carrier's National schedule (`interstate`), by the test `expected_delivery_on()` uses. The summary printed the harvest's two start dates as "Local delivery" and "Interstate"; it now lists the days the local and the interstate deliveries are booked for, each order's own day, and shows the harvest's dates, as "from", only where no delivery has a day. |
 
 ### Seeds
 

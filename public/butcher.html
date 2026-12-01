@@ -230,6 +230,21 @@ function balanceHtml(){
       <tfoot>${row(b.left < 0 ? "Over — more sold than there is" : "Remaining — not sold", b.left, b.left < 0 ? "over" : "")}</tfoot></table>`;
 }
 
+// When the deliveries go. A harvest's two dates are only the days delivery
+// starts from; an order's own day is the carrier's first run on or after them
+// (88), or the day typed on the order. The summary shows those days, the local
+// ones and the interstate ones (95), so it says what the orders and the
+// delivery list say — and the harvest's own date, as "from", only where no
+// delivery has a day yet.
+function deliveryDates(){
+  const h = DOC.harvest, rows = DEL ? DEL.deliveries : [];
+  const days = inter => [...new Set(rows.filter(o => (o.interstate === true) === inter).map(o => o.deliver_on || o.expected_on).filter(Boolean))].sort();
+  const cell = (label, list, from) => list.length ? `<div><span>${label}</span><b>${list.map(fmtDay).join("<br>")}</b></div>`
+    : from ? `<div><span>${label}</span><b>from ${fmtDay(from)}</b></div>` : "";
+  return cell("Local delivery", days(false), h.delivery_on)
+    + cell("Interstate" + (h.interstate_note ? " — " + esc(h.interstate_note) : ""), days(true), h.interstate_on);
+}
+
 function pageSummary(){
   const h = DOC.harvest, boxes = DOC.boxes;
   // A box is a carton (migration 75): a pack that fills two is two boxes. Count both.
@@ -240,8 +255,7 @@ function pageSummary(){
       <div><span>Harvest</span><b>${fmtDay(h.harvest_on)}</b></div>
       <div><span>Butchering</span><b>${fmtDay(h.butcher_on)}</b></div>
       <div><span>Pick-up</span><b>${fmtDay(h.pickup_on)}</b></div>
-      ${h.delivery_on ? `<div><span>Local delivery</span><b>${fmtDay(h.delivery_on)}</b></div>` : ""}
-      ${h.interstate_on ? `<div><span>Interstate${h.interstate_note ? " — " + esc(h.interstate_note) : ""}</span><b>${fmtDay(h.interstate_on)}</b></div>` : ""}
+      ${deliveryDates()}
       ${h.head ? `<div><span>Head</span><b>${h.head}</b></div>` : ""}
       ${h.carcass_kg ? `<div><span>Cold carcass</span><b>${kg(h.carcass_kg)} kg</b></div>` : ""}
     </div>
