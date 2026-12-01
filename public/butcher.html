@@ -73,6 +73,8 @@ tfoot td{font-weight:700;border-top:2px solid var(--ink);border-bottom:0}
 .notes div b{flex:0 0 130px}
 .tag{display:inline-block;border-radius:4px;padding:1px 7px;font-size:11.5px;font-weight:700;background:var(--paper);color:var(--ink2);white-space:nowrap}
 .tag.delivery{background:var(--warn-soft);color:var(--warn)}
+/* The day a delivery goes, beside its tag on the customer list. */
+td small.when{white-space:nowrap;color:var(--ink);font-weight:700;margin-left:4px}
 .kgin{width:86px;text-align:right;font-family:var(--mono);padding:6px 8px;margin:0}
 /* What the customer chose (soup bones or none): it changes what goes in the box, so it is loud. */
 .ans{display:inline-block;border:2px solid var(--ink);border-radius:6px;padding:4px 12px;font-size:15px;font-weight:700;margin:0 8px 12px 0}
@@ -276,17 +278,24 @@ function pageSummary(){
   </section>`;
 }
 
+// The day a box's delivery goes: the one typed on the order, else the day the
+// carrier's schedule gives it (88), which the delivery list carries. So the
+// customer list and a box's own sheet say what the order and the delivery list say.
+const dayOf = b => { const o = b.ship && DEL ? DEL.deliveries.find(x => x.ref === b.order_ref) : null, typed = b.ship?.deliver_on || o?.deliver_on;
+  return typed ? { d: typed, expected: false } : o?.expected_on ? { d: o.expected_on, expected: true } : null; };
+const dayText = y => (y.expected ? "expected " : "") + fmtDay(y.d);
+
 function pageCustomers(){
   const boxes = DOC.boxes;
   const firstOfLine = new Map(); boxes.forEach(b => { if(!firstOfLine.has(b.line_id)) firstOfLine.set(b.line_id, b.box_no); });
   return `<section class="page" data-part="customers">${head("Customers", `${boxes.length} box${boxes.length === 1 ? "" : "es"}`)}
     <table><thead><tr><th>Box</th><th>Customer</th><th class="ph">Phone</th><th>How it leaves</th><th>Pack</th><th>Of</th><th class="num">Packed kg</th><th>Packed</th></tr></thead><tbody>
-      ${boxes.map(b => { const first = firstOfLine.get(b.line_id) === b.box_no, s = b.ship;
+      ${boxes.map(b => { const first = firstOfLine.get(b.line_id) === b.box_no, s = b.ship, day = dayOf(b);
         return `<tr><td class="box">${b.box_no}</td>
         <td class="who">${esc(b.customer)}${b.to_name && b.to_name !== b.customer ? `<br><small>for ${esc(b.to_name)}</small>` : ""}<br><small>${esc(b.order_ref)}${b.to_phone ? `<span class="ph2"> · ${esc(b.to_phone)}</span>` : ""}</small></td>
         <td class="m ph">${esc(b.to_phone || "")}</td>
-        <td><span class="tag ${b.fulfilment}">${esc(FUL[b.fulfilment])}</span>${s ? `<br><small>${esc([s.street, s.suburb, s.state, s.postcode].filter(Boolean).join(", "))}
-          ${s.deliver_on ? "<br>" + fmtDay(s.deliver_on) : ""}${s.carrier_ref ? " · label " + esc(s.carrier_ref) : ""}${s.instructions ? "<br>" + esc(s.instructions) : ""}</small>` : ""}</td>
+        <td><span class="tag ${b.fulfilment}">${esc(FUL[b.fulfilment])}</span>${day ? ` <small class="when">${dayText(day).replace(/ \d{4}$/, "")}</small>` : ""}${s ? `<br><small>${esc([s.street, s.suburb, s.state, s.postcode].filter(Boolean).join(", "))}
+          ${s.carrier_ref ? " · label " + esc(s.carrier_ref) : ""}${s.instructions ? "<br>" + esc(s.instructions) : ""}</small>` : ""}</td>
         <td class="pk">${esc(b.pack)}${ofPack(b) ? `<br><small>${ofPack(b)}</small>` : ""}${answers(b).map(([k, v]) => `<br><small><b>${esc(k)}: ${esc(v)}</b></small>`).join("")}</td><td class="m">${b.idx} of ${b.of}</td>
         ${first ? `<td class="num"><input class="kgin" type="number" step="any" min="0" inputmode="decimal" data-line="${b.line_id}" value="${esc(b.actual_kg ?? "")}" ${CAN_PACK ? "" : "disabled"}
               aria-label="Packed weight for box ${b.box_no}"></td>
@@ -352,7 +361,7 @@ function pageBox(b){
       : `${b.butcher_comment ? `<h2>Butcher’s comments</h2><p class="say">${esc(b.butcher_comment)}${saidBy(b) ? `<small>${saidBy(b)}</small>` : ""}</p>` : ""}
         ${CAN_PACK ? `<p class="noprint" style="margin:14px 0 0"><button type="button" class="ghost" data-act="editsheet" data-box="${b.box_no}">${FARM() ? "Change this sheet for this order" : "Change an instruction or add a comment"}</button></p>` : ""}`}
     ${s ? `<h2>Going by carrier</h2><p style="margin:0;font-size:13.5px">${esc(b.to_name)} · ${esc(b.to_phone || "")}<br>${esc([s.street, s.suburb, s.state, s.postcode].filter(Boolean).join(", "))}
-      ${s.deliver_on ? "<br>Delivery " + fmtDay(s.deliver_on) : ""}${s.carrier_ref ? " · shipping label " + esc(s.carrier_ref) : ""}${s.instructions ? "<br>" + esc(s.instructions) : ""}</p>` : ""}
+      ${dayOf(b) ? "<br>Delivery " + dayText(dayOf(b)) : ""}${s.carrier_ref ? " · shipping label " + esc(s.carrier_ref) : ""}${s.instructions ? "<br>" + esc(s.instructions) : ""}</p>` : ""}
   </section>`;
 }
 function pageRemaining(){
