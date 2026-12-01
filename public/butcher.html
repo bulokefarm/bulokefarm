@@ -99,6 +99,8 @@ textarea:focus{outline:2px solid var(--accent);outline-offset:1px}
 .editbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:14px}
 .editbar span{flex:1;min-width:200px;font-size:12.5px;color:var(--ink2)}
 button.link{background:none;color:var(--accent);padding:0;font-size:inherit;text-decoration:underline;border-radius:0}
+/* On paper the customer list has the phone under the name instead of in a column of its own. */
+.ph2{display:none}
 
 @page{margin:12mm;size:A4 portrait}
 @media print{
@@ -112,6 +114,29 @@ button.link{background:none;color:var(--accent);padding:0;font-size:inherit;text
   .scroll{overflow:visible}
   thead{display:table-header-group}
   tr{break-inside:avoid}
+  /* The summary and the customer list are a sheet of paper each where they can be:
+     closer rows, the packs beside the balance, and on the customer list the phone
+     under the name, where it does not cost a column. The box sheets are left as they are. */
+  [data-part="summary"] table,[data-part="customers"] table{font-size:12px}
+  [data-part="summary"] :is(th,td),[data-part="customers"] :is(th,td){padding:4px 6px}
+  [data-part="summary"] td small,[data-part="customers"] td small{font-size:10.5px}
+  [data-part="summary"] td.box,[data-part="customers"] td.box{width:38px;font-size:13.5px}
+  [data-part="summary"] h2{margin:12px 0 2px}
+  [data-part="summary"] .dates{gap:6px 14px}
+  .pair{display:flex;gap:30px;align-items:flex-start}
+  .pair > div{flex:1;min-width:0}
+  .pair > div:empty{display:none}
+  [data-part="summary"] br.pb{display:none}
+  [data-part="summary"] br.pb + small::before{content:"· "}
+  [data-part="customers"] .ph{display:none}
+  [data-part="customers"] .ph2{display:inline;color:var(--ink)}
+  [data-part="customers"] td.who{min-width:128px}
+  [data-part="customers"] td.pk{min-width:134px}
+  [data-part="customers"] td.m{font-size:11.5px}
+  [data-part="customers"] .tag{font-size:10.5px}
+  [data-part="customers"] .kgin{width:66px;padding:2px 4px}
+  [data-part="customers"] td.tick{width:46px}
+  [data-part="customers"] td.tick input{width:17px;height:17px}
 }
 </style>
 <script src="/nav.js" defer></script>
@@ -221,14 +246,14 @@ function pageSummary(){
       ${h.carcass_kg ? `<div><span>Cold carcass</span><b>${kg(h.carcass_kg)} kg</b></div>` : ""}
     </div>
     ${h.butcher_note ? `<p class="gap" style="margin-top:12px">${esc(h.butcher_note)}</p>` : ""}
-    <h2>Packs</h2>
+    <div class="pair"><div><h2>Packs</h2>
     <table><thead><tr><th>Pack</th><th class="num">How many</th><th class="num">Boxes</th></tr></thead><tbody>
       ${[...bySize].map(([p, v]) => `<tr><td>${esc(p)}</td><td class="num">${v.packs}</td><td class="num">${v.boxes}</td></tr>`).join("")}</tbody>
-      <tfoot><tr><td>${kg(totalKg)} kg</td><td class="num">${packs}</td><td class="num">${boxes.length}</td></tr></tfoot></table>
-    ${balanceHtml()}
+      <tfoot><tr><td>${kg(totalKg)} kg</td><td class="num">${packs}</td><td class="num">${boxes.length}</td></tr></tfoot></table></div>
+    <div>${balanceHtml()}</div></div>
     <h2>Boxes</h2>
     <table><thead><tr><th>Box</th><th>Customer</th><th>Pack</th><th>How it leaves</th><th>Of</th></tr></thead><tbody>
-      ${boxes.map(b => `<tr><td class="box">${b.box_no}</td><td>${esc(b.customer)}</td><td>${esc(b.pack)}${ofPack(b) ? `<br><small>${ofPack(b)}</small>` : ""}${answers(b).map(([k, v]) => `<br><small>${esc(k)}: ${esc(v)}</small>`).join("")}${
+      ${boxes.map(b => `<tr><td class="box">${b.box_no}</td><td>${esc(b.customer)}</td><td>${esc(b.pack)}${ofPack(b) ? ` <br class="pb"><small>${ofPack(b)}</small>` : ""}${answers(b).map(([k, v]) => `<br><small>${esc(k)}: ${esc(v)}</small>`).join("")}${
           changesText(b) ? `<br><small><b>Changed for this order: ${changesText(b)}</b></small>` : ""}${b.butcher_comment ? `<br><small>Butcher’s comment on the sheet</small>` : ""}</td>
         <td><span class="tag ${b.fulfilment}">${esc(FUL[b.fulfilment])}</span></td><td class="m">${b.idx} of ${b.of}</td></tr>`).join("")}
       ${DOC.remaining_sheet ? `<tr><td class="box">+</td><td>Remaining</td><td colspan="3">Everything left over — see the last sheet</td></tr>`
@@ -241,14 +266,14 @@ function pageCustomers(){
   const boxes = DOC.boxes;
   const firstOfLine = new Map(); boxes.forEach(b => { if(!firstOfLine.has(b.line_id)) firstOfLine.set(b.line_id, b.box_no); });
   return `<section class="page" data-part="customers">${head("Customers", `${boxes.length} box${boxes.length === 1 ? "" : "es"}`)}
-    <table><thead><tr><th>Box</th><th>Customer</th><th>Phone</th><th>How it leaves</th><th>Pack</th><th>Of</th><th class="num">Packed kg</th><th>Packed</th></tr></thead><tbody>
+    <table><thead><tr><th>Box</th><th>Customer</th><th class="ph">Phone</th><th>How it leaves</th><th>Pack</th><th>Of</th><th class="num">Packed kg</th><th>Packed</th></tr></thead><tbody>
       ${boxes.map(b => { const first = firstOfLine.get(b.line_id) === b.box_no, s = b.ship;
         return `<tr><td class="box">${b.box_no}</td>
-        <td>${esc(b.customer)}${b.to_name && b.to_name !== b.customer ? `<br><small>for ${esc(b.to_name)}</small>` : ""}<br><small>${esc(b.order_ref)}</small></td>
-        <td class="m">${esc(b.to_phone || "")}</td>
+        <td class="who">${esc(b.customer)}${b.to_name && b.to_name !== b.customer ? `<br><small>for ${esc(b.to_name)}</small>` : ""}<br><small>${esc(b.order_ref)}${b.to_phone ? `<span class="ph2"> · ${esc(b.to_phone)}</span>` : ""}</small></td>
+        <td class="m ph">${esc(b.to_phone || "")}</td>
         <td><span class="tag ${b.fulfilment}">${esc(FUL[b.fulfilment])}</span>${s ? `<br><small>${esc([s.street, s.suburb, s.state, s.postcode].filter(Boolean).join(", "))}
           ${s.deliver_on ? "<br>" + fmtDay(s.deliver_on) : ""}${s.carrier_ref ? " · label " + esc(s.carrier_ref) : ""}${s.instructions ? "<br>" + esc(s.instructions) : ""}</small>` : ""}</td>
-        <td>${esc(b.pack)}${ofPack(b) ? `<br><small>${ofPack(b)}</small>` : ""}${answers(b).map(([k, v]) => `<br><small><b>${esc(k)}: ${esc(v)}</b></small>`).join("")}</td><td class="m">${b.idx} of ${b.of}</td>
+        <td class="pk">${esc(b.pack)}${ofPack(b) ? `<br><small>${ofPack(b)}</small>` : ""}${answers(b).map(([k, v]) => `<br><small><b>${esc(k)}: ${esc(v)}</b></small>`).join("")}</td><td class="m">${b.idx} of ${b.of}</td>
         ${first ? `<td class="num"><input class="kgin" type="number" step="any" min="0" inputmode="decimal" data-line="${b.line_id}" value="${esc(b.actual_kg ?? "")}" ${CAN_PACK ? "" : "disabled"}
               aria-label="Packed weight for box ${b.box_no}"></td>
             <td class="tick"><input type="checkbox" data-line="${b.line_id}" ${b.packed ? "checked" : ""} ${CAN_PACK ? "" : "disabled"} aria-label="Box ${b.box_no} packed"></td>`
