@@ -2035,8 +2035,9 @@ async function viewDelivery(){
     if(!o.cartons) out.push("no cartons"); return out; };
   const bad = rows.filter(o => probs(o).length).length;
   $("#out").innerHTML = `<div class="controls noprint"><label class="grow">Harvest${harvestChips(false)}</label>
-      <label>Look up a postcode<input id="pcq" inputmode="numeric" maxlength="4" style="width:130px" placeholder="3934"></label><div id="pcr" style="font-size:13px;min-width:200px;padding-bottom:8px"></div></div>
-    <p class="lede">Deliveries on ${h ? esc(h.code) : "every harvest"} for ${esc(S.biz?.order_prefix || "BF")}. A delivery with no day typed goes on the manifest on the day the <a href="#schedule">carrier's schedule</a> gives it, shown as “expected”; type a day to overrule it. Check the dates, download the manifest, import it under Jobs in Detrack, then paste the Detrack numbers and tracking links back here and add the labels it makes.
+      <label>Look up a postcode<input id="pcq" inputmode="numeric" maxlength="4" style="width:130px" placeholder="3934"></label><div id="pcr" style="font-size:13px;min-width:200px;padding-bottom:8px"></div>
+      <a class="btn" href="https://app.detrack.com/" target="_blank" rel="noopener">Open Detrack ↗</a></div>
+    <p class="lede">Deliveries on ${h ? esc(h.code) : "every harvest"} for ${esc(S.biz?.order_prefix || "BF")}. A delivery with no day typed goes on the manifest on the day the <a href="#schedule">carrier's schedule</a> gives it, shown as “expected”; type a day to overrule it. Check the dates, download the manifest, import it under Jobs in <a href="https://app.detrack.com/" target="_blank" rel="noopener">Detrack</a>, then paste the Detrack numbers and tracking links back here and add the labels it makes.
       ${h ? (h.butcher_released_at ? "The butcher sees this list, the manifest and the labels on their sheets." : "The butcher will see this list, the manifest and the labels once this harvest's sheets are released to them.") : ""}</p>
     ${bad ? `<p class="gap"><b>${bad} deliver${bad === 1 ? "y needs" : "ies need"} attention</b> before the manifest is right — see the notes in red.</p>` : ""}` +
     (rows.length ? `<div style="overflow-x:auto"><table class="lines"><thead><tr><th>ID</th><th>To</th><th>Address</th><th>Zone · days</th><th>Deliver on</th><th class="num">Fee, ex GST</th><th class="num">Cartons</th>
