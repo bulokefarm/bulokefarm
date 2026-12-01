@@ -42,6 +42,10 @@
 
     <p class="muted" id="order-loading">Loading what’s available…</p>
 
+    <!-- What cannot be ordered today, and somewhere to leave an email address.
+         Outside the order form: it holds a form of its own. -->
+    <div id="order-closed" hidden></div>
+
     <form class="order-form" id="order-form" novalidate hidden>
 
       <section class="order-step" aria-labelledby="step-order">
@@ -56,6 +60,7 @@
           </div>
         </div>
         <div id="cart-totals" aria-live="polite"></div>
+        <p class="callout" id="cart-room" role="status" hidden></p>
       </section>
 
       <section class="order-step" aria-labelledby="step-how">

@@ -486,6 +486,38 @@ h1 + .lede, h2 + .lede { margin-top: var(--s5); }
 .choice-sub { display: block; color: var(--muted); font-size: .9375rem; line-height: 1.45; }
 .choice-price { flex: none; font-weight: 700; white-space: nowrap; }
 
+/* a size that does not fit what the harvest has left: there, but not to be chosen */
+.choice:has(input:disabled) { cursor: default; }
+.choice:has(input:disabled):hover { border-color: var(--line); }
+.choice:has(input:disabled) .choice-title,
+.choice:has(input:disabled) .choice-price { color: var(--muted); }
+
+/* A pack with no harvest to order from: its sizes and prices to read, and
+   an email address in place of the button. */
+.packs { list-style: none; margin: 0; padding: 0; }
+.choice.is-static { cursor: default; }
+.choice.is-static:hover { border-color: var(--line); }
+
+.closed {
+  margin-top: var(--s5); padding: var(--s4);
+  border: 1px solid var(--amber); border-radius: var(--radius-sm);
+  background: rgba(240, 198, 116, .08);
+}
+.closed p { margin: 0; }
+.interest { margin-top: var(--s4); }
+.interest-row { display: flex; flex-wrap: wrap; gap: var(--s3); }
+.interest-row input { flex: 1 1 220px; min-width: 0; }
+.interest-row .btn { flex: 0 0 auto; }
+.interest-status { font-weight: 600; color: var(--accent-hi); }
+/* empty, it stays in the page (it is a live region) but takes no room */
+.interest-status:not(:empty) { margin-top: var(--s3); }
+.interest-status.is-error { color: var(--error); }
+.interest .fine { margin-top: var(--s3); }
+.interest.is-done .interest-row, .interest.is-done .fine { display: none; }
+.interest.is-done .interest-status { margin-top: 0; font-weight: 400; color: var(--text); }
+.closed-more { margin: var(--s5) 0 0; }
+#order-closed .closed { margin: 0 0 var(--s5); }
+
 /* a product's question (beef: soup bones): its few choices side by side */
 .choices-row { display: flex; flex-wrap: wrap; }
 .choices-row .choice { flex: 1 1 132px; align-items: center; gap: var(--s2); padding-inline: var(--s3); }
@@ -651,7 +683,8 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline-offs
   .site-header { position: static; background: none; border: 0; min-height: 0; }
   .site-nav, .nav-toggle, .btn-order, .skip-link, .noscript-nav,
   .hero-img, .hero::after, .gallery-thumbs, .actions, .tile-cta,
-  .cart-add, .cart-controls .link-btn, .qty button, .order-submit .btn, .buy-row, .buy-status { display: none !important; }
+  .cart-add, .cart-controls .link-btn, .qty button, .order-submit .btn, .buy-row, .buy-status,
+  .interest { display: none !important; }
   .hero-inner, .band, .page { padding-block: 16pt; }
   .band-alt { border: 0; }
   a { color: #000; }

@@ -77,19 +77,33 @@ create policy subscriber_delete on subscriber
 grant select, insert, update, delete on subscriber to authenticated;
 
 -- A subscriber, and whether they have ever ordered.
-create or replace view v_subscriber with (security_invoker = on) as
-select s.id, s.farm_id, s.email, s.first_name, s.last_name, s.state, s.status, s.status_on,
-       s.status_note, s.opted_in_on, s.source, s.created_at,
-       c.id                     as customer_id,
-       c.name                   as customer_name,
-       coalesce(c.orders, 0)    as orders
-  from subscriber s
-  left join lateral (
-    select vc.id, vc.name, vc.orders
-      from v_customer vc
-     where vc.farm_id = s.farm_id and lower(vc.email) = lower(s.email)
-     order by vc.orders desc, vc.created_at
-     limit 1) c on true;
+--
+-- 96 appends two columns to this view (interest, interest_on). Once
+-- they are there this steps aside: replacing the view with fewer
+-- columns fails with "cannot drop columns from view", and a re-run of
+-- this file would stop here.
+do $guard$
+begin
+  if not exists (select 1 from information_schema.columns
+                  where table_schema = 'public' and table_name = 'v_subscriber'
+                    and column_name = 'interest') then
+    execute $v$
+      create or replace view v_subscriber with (security_invoker = on) as
+      select s.id, s.farm_id, s.email, s.first_name, s.last_name, s.state, s.status, s.status_on,
+             s.status_note, s.opted_in_on, s.source, s.created_at,
+             c.id                     as customer_id,
+             c.name                   as customer_name,
+             coalesce(c.orders, 0)    as orders
+        from subscriber s
+        left join lateral (
+          select vc.id, vc.name, vc.orders
+            from v_customer vc
+           where vc.farm_id = s.farm_id and lower(vc.email) = lower(s.email)
+           order by vc.orders desc, vc.created_at
+           limit 1) c on true
+    $v$;
+  end if;
+end $guard$;
 
 grant select on v_subscriber to authenticated;
 

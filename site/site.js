@@ -9,11 +9,18 @@
  *      and prices are always read fresh from the shop, and the server
  *      ignores any price a browser sends anyway. Customers choose from what
  *      is offered; there is deliberately no free-text request anywhere.
- *   3. Talks to the shop: three functions, and nothing else on the network.
- *        shop_front       what is for sale and when the next harvest is
- *        delivery_lookup  whether the carrier goes to a postcode, and when
- *        place_order      writes the order, returns its reference
+ *   3. Talks to the shop: four functions, and nothing else on the network.
+ *        shop_front         what is for sale and when the next harvest is
+ *        delivery_lookup    whether the carrier goes to a postcode, and when
+ *        place_order        writes the order, returns its reference
+ *        register_interest  takes an email address for a pack that cannot
+ *                           be ordered today, onto the mailing list
  *      and, when place_order says it queued emails, wakes send-mail.
+ *
+ *      A pack cut from a harvest can be ordered only while a harvest of
+ *      its kind is open with room for it (canOrder below; place_order
+ *      refuses anything else). Until then the pack and its prices stay on
+ *      the page, and an email address is asked for in place of the button.
  *   4. Renders whichever page it is on: the shop home (body data-page="home"),
  *      a product (body data-product="beef"), the order form
  *      (body data-page="order"), or the page the Unsubscribe link in an
@@ -251,6 +258,88 @@
   const takingOrders = (shop, kind) =>
     shop.harvests.find((h) => h.kind === kind && h.status === "open" && !isFull(h)) || null;
 
+  // The most boxes an order of this kind could still be: what the roomiest
+  // open harvest has left, and no limit while a harvest's balance is not
+  // known. Nought means there is no harvest to put an order on.
+  function roomLeft(shop, kind) {
+    return shop.harvests.reduce((most, h) =>
+      (h.kind !== kind || h.status !== "open" ? most
+        : Math.max(most, knowsLeft(h) ? h.left_boxes : Infinity)), 0);
+  }
+  const boxesOf = (o) => Math.max(1, Number(o.cartons) || 1);
+
+  // A pack cut from a harvest can be ordered only while one is open with
+  // room. place_order() has the same rule and refuses anything else, so
+  // this is what the page offers, not what keeps an order out. Anything
+  // not cut from a harvest (pies) is not waiting on one.
+  const canOrder = (shop, p) => !p.from_harvest || roomLeft(shop, p.kind) > 0;
+  const fitsNow = (shop, p, o) => !p.from_harvest || boxesOf(o) <= roomLeft(shop, p.kind);
+
+  // ["beef","lamb"] -> "beef or lamb"
+  const listOr = (a) => (a.length < 2 ? a.join("") : a.slice(0, -1).join(", ") + " or " + a[a.length - 1]);
+
+  /* ---------------------------------------------------------- tell me when */
+
+  // In place of the button, for packs that cannot be ordered today: an
+  // email address. register_interest() puts it on the mailing list with
+  // the kinds asked about, and the farm writes to the list when a harvest
+  // opens. One listener (below) serves every such form on a page.
+  function closedHtml(products) {
+    const names = [], kinds = [];
+    products.forEach((p) => {
+      const n = p.name.toLowerCase();
+      if (names.indexOf(n) < 0) names.push(n);
+      if (kinds.indexOf(p.kind) < 0) kinds.push(p.kind);
+    });
+    return '<div class="closed">' +
+      "<p><strong>We’re not taking " + esc(listOr(names)) + " orders right now.</strong> " +
+        "Leave your email and we’ll let you know as soon as we are.</p>" +
+      '<form class="interest" novalidate data-kinds="' + esc(kinds.join(" ")) + '">' +
+        '<div class="interest-row">' +
+          '<input type="email" name="email" autocomplete="email" inputmode="email" required maxlength="200" ' +
+            'placeholder="Your email address" aria-label="Your email address">' +
+          '<button class="btn" type="submit">Tell me when</button>' +
+        "</div>" +
+        // Not for people. A script that fills this in is thanked and ignored.
+        '<div class="hp" aria-hidden="true"><label>Website ' +
+          '<input type="text" name="website" tabindex="-1" autocomplete="off"></label></div>' +
+        '<p class="interest-status" role="status"></p>' +
+        '<p class="fine">This adds you to our mailing list: we write when a harvest opens for orders, ' +
+          "and every email has an unsubscribe link.</p>" +
+      "</form></div>";
+  }
+
+  document.addEventListener("submit", (ev) => {
+    const form = ev.target && ev.target.closest ? ev.target.closest("form.interest") : null;
+    if (!form) return;
+    ev.preventDefault();
+    const input = form.elements.email, btn = $("button", form), status = $(".interest-status", form);
+    if (btn.disabled) return;
+    const email = input.value.trim();
+    const fail = (html) => { status.className = "interest-status is-error"; status.innerHTML = html; };
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+      fail("That email address doesn’t look right.");
+      input.focus();
+      return;
+    }
+    btn.disabled = true;
+    status.className = "interest-status";
+    status.textContent = "One moment…";
+    rpc("register_interest", { p_farm: SHOP.farm, p: {
+      email: email,
+      kinds: (form.dataset.kinds || "").split(" ").filter(Boolean),
+      website: form.elements.website.value
+    } }).then(() => {
+      form.classList.add("is-done");
+      status.innerHTML = "<strong>Thanks, you’re on the list.</strong> We’ll email " + esc(email) +
+        " as soon as we’re taking orders.";
+    }, (e) => {
+      btn.disabled = false;
+      // The message as it came, with our address made tappable if it is in there.
+      fail(esc(e && e.message ? e.message : UNREACHABLE).split(esc(EMAIL)).join(mailto(EMAIL)));
+    });
+  });
+
   /* ---------------------------------------------------------- harvest dates */
 
   function harvestItem(h) {
@@ -297,7 +386,7 @@
   function harvestBlock(shop, kind) {
     const mine = shop.harvests.filter((h) => h.kind === kind);
     if (!mine.length) {
-      return '<p class="muted">Next harvest dates to be confirmed — order now and we’ll be in touch.</p>';
+      return '<p class="muted">Next harvest dates to be confirmed.</p>';
     }
     return '<ul class="harvest-list">' + mine.map(harvestItem).join("") + "</ul>";
   }
@@ -488,8 +577,10 @@
 
   /* ---------------------------------------------------------- shop home */
 
-  function tileHtml(p) {
-    const extra = p.deposit_cents > 0 ? money(p.deposit_cents) + " deposit per pack"
+  function tileHtml(shop, p) {
+    const open = canOrder(shop, p);
+    const extra = !open ? "Not taking orders right now"
+      : p.deposit_cents > 0 ? money(p.deposit_cents) + " deposit per pack"
       : (p.local_only ? "Pick-up / local only" : "");
     return '<a class="tile" href="' + esc(productHref(p)) + '">' +
       '<div class="tile-photo">' + (p.image_url
@@ -498,7 +589,7 @@
         "<h3>" + esc(p.name) + "</h3>" +
         (p.summary ? '<span class="tile-summary">' + esc(p.summary) + "</span>" : "") +
         '<span class="tile-price">' + esc(fromPrice(p)) + (extra ? "<small>" + esc(extra) + "</small>" : "") + "</span>" +
-        '<span class="tile-cta">' + (p.options.length > 1 ? "Choose yours" : "Order") + " &rarr;</span>" +
+        '<span class="tile-cta">' + (!open ? "See the packs" : p.options.length > 1 ? "Choose yours" : "Order") + " &rarr;</span>" +
       "</div></a>";
   }
 
@@ -506,24 +597,33 @@
     const tiles = $("#shop-products"), dates = $("#shop-harvests");
     loadShop().then((shop) => {
       const selling = shop.products.filter((p) => p.options.length);
-      if (tiles) tiles.innerHTML = selling.length ? selling.map(tileHtml).join("") : unavailableHtml();
+      const cut = selling.filter((p) => p.from_harvest);
+      if (tiles) tiles.innerHTML = selling.length ? selling.map((p) => tileHtml(shop, p)).join("") : unavailableHtml();
       if (dates) {
-        const cut = selling.filter((p) => p.from_harvest);
-        dates.innerHTML = cut.length ? cut.map((p) =>
-          '<div class="card"><h3>' + esc(p.name) + " packs</h3>" + harvestBlock(shop, p.kind) +
-          '<p class="card-cta"><a class="btn btn-ghost" href="' + productHref(p) + '">Choose your ' +
-            esc(p.name.toLowerCase()) + " pack &rarr;</a></p></div>").join("")
-          : '<p class="muted">Next harvest dates to be confirmed — order now and we’ll be in touch.</p>';
+        // A kind with no harvest to order from says so, and asks for an email address.
+        dates.innerHTML = cut.length ? cut.map((p) => {
+          const open = canOrder(shop, p), name = esc(p.name.toLowerCase());
+          return '<div class="card"><h3>' + esc(p.name) + " packs</h3>" + harvestBlock(shop, p.kind) +
+            (open ? "" : closedHtml([p])) +
+            '<p class="card-cta"><a class="btn btn-ghost" href="' + productHref(p) + '">' +
+              (open ? "Choose your " + name + " pack" : "See the " + name + " packs") + " &rarr;</a></p></div>";
+        }).join("")
+          : '<p class="muted">Next harvest dates to be confirmed.</p>';
       }
-      // One line in the picture at the top: what can be ordered today, and how much of it is left.
+      // One line in the picture at the top: what can be ordered today, and how
+      // much of it is left. Or, with nothing to order, that and where to ask.
       const now = $("#hero-now");
       if (now) {
-        const bits = selling.filter((p) => p.from_harvest).map((p) => {
+        const bits = cut.map((p) => {
           const h = takingOrders(shop, p.kind), left = h && leftOf(h);
           return h ? p.name + (left ? " — " + left.short : "") : "";
         }).filter(Boolean);
         if (bits.length) {
           now.innerHTML = "<strong>Taking orders now:</strong> " + bits.map(esc).join(" · ");
+          now.hidden = false;
+        } else if (cut.length) {
+          now.innerHTML = "<strong>We’re not taking " + esc(listOr(cut.map((p) => p.name.toLowerCase()))) +
+            " orders right now.</strong> Leave your email below and we’ll tell you when the next harvest opens.";
           now.hidden = false;
         }
       }
@@ -602,29 +702,62 @@
         return;
       }
       const weighed = p.options.some((o) => o.size_kg != null);
-      // How many of each pack the harvest now taking orders still has room for.
+      const ordering = canOrder(shop, p);
+      // How many of each pack the harvest now taking orders still has room
+      // for. A pack too big for it goes on a later open harvest if one has
+      // the room, and otherwise cannot be chosen.
       const open = p.from_harvest ? takingOrders(shop, p.kind) : null;
-      const roomFor = (o) => {
+      const fits = (o) => fitsNow(shop, p, o);
+      const leftNote = (o) => {
         if (!open || !knowsLeft(open)) return "";
-        const n = Math.floor(open.left_boxes / (o.cartons || 1));
+        const n = Math.floor(open.left_boxes / boxesOf(o));
         return n > 0 ? '<span class="choice-left">' + n + " left on this harvest</span>"
-                     : '<span class="choice-left is-none">Not enough left on this harvest — we’ll put it on the next</span>';
+          : '<span class="choice-left is-none">Not enough left on this harvest' +
+            (fits(o) ? " — we’ll put it on the next" : "") + "</span>";
       };
+      const optionText = (o) =>
+        '<span class="choice-text"><span class="choice-title">' + esc(optionName(o)) + "</span>" +
+        (o.size_kg == null && o.label && o.name !== o.label ? '<span class="choice-sub">' + esc(o.name) + "</span>" : "") +
+        (ordering ? leftNote(o) : "") +
+        '</span><span class="choice-price">' + esc(priceText(p, o.price_cents)) + "</span>";
+      const notes =
+        '<div class="note">' +
+          (isEstimate(p) ? "<p><strong>Prices are estimates.</strong> The final price is by packed retail weight.</p>" : "") +
+          (p.deposit_cents > 0
+            ? "<p><strong>" + money(p.deposit_cents) + " deposit per pack</strong> secures your order. No payment now — " +
+              "we’ll email an invoice for the deposit with payment details, and the balance is invoiced once your order is packed.</p>"
+            : "<p><strong>No deposit, and no payment now.</strong> We’ll email an invoice with payment details.</p>") +
+          (p.local_only ? "<p><strong>Pick-up / local only.</strong> Further away? Email " + mailto(EMAIL) + " and we’ll see what we can arrange.</p>" : "") +
+        "</div>";
 
       const title = $("#product-name");
       if (title && p.name) title.textContent = p.name;
       if (sum && p.summary) sum.textContent = p.summary;
       if (desc) desc.innerHTML = descriptionHtml(p.description);
+      if (harvest && p.from_harvest) {
+        harvest.innerHTML = "<h2>Next harvest</h2>" + harvestBlock(shop, p.kind);
+        harvest.hidden = false;
+      }
 
+      // No harvest to order from: the sizes and prices to read, and an
+      // email address in place of the button.
+      if (!ordering) {
+        buy.innerHTML =
+          '<p class="label">' + (weighed ? "Sizes" : "Choices") + "</p>" +
+          '<ul class="choices packs">' + p.options.map((o) =>
+            '<li class="choice is-static">' + optionText(o) + "</li>").join("") + "</ul>" +
+          closedHtml([p]) + notes;
+        return;
+      }
+
+      const first = p.options.findIndex(fits);
       buy.innerHTML =
         '<form class="buy" id="buy-form">' +
           "<fieldset><legend>" + (weighed ? "Size" : "Choose") + '</legend><div class="choices">' +
             p.options.map((o, i) =>
-              '<label class="choice"><input type="radio" name="option" value="' + esc(o.id) + '"' + (i === 0 ? " checked" : "") + ">" +
-              '<span class="choice-text"><span class="choice-title">' + esc(optionName(o)) + "</span>" +
-              (o.size_kg == null && o.label && o.name !== o.label ? '<span class="choice-sub">' + esc(o.name) + "</span>" : "") +
-              roomFor(o) +
-              '</span><span class="choice-price">' + esc(priceText(p, o.price_cents)) + "</span></label>").join("") +
+              '<label class="choice"><input type="radio" name="option" value="' + esc(o.id) + '"' +
+              (i === first ? " checked" : "") + (fits(o) ? "" : " disabled") + ">" +
+              optionText(o) + "</label>").join("") +
           "</div></fieldset>" +
           p.questions.map((q, n) =>
             "<fieldset><legend>" + esc(q.label) + '</legend><div class="choices choices-row">' +
@@ -638,20 +771,7 @@
             '<button class="btn" type="submit">Add to order</button>' +
           "</div>" +
           '<p class="buy-status" role="status"></p>' +
-        "</form>" +
-        '<div class="note">' +
-          (isEstimate(p) ? "<p><strong>Prices are estimates.</strong> The final price is by packed retail weight.</p>" : "") +
-          (p.deposit_cents > 0
-            ? "<p><strong>" + money(p.deposit_cents) + " deposit per pack</strong> secures your order. No payment now — " +
-              "we’ll email an invoice for the deposit with payment details, and the balance is invoiced once your order is packed.</p>"
-            : "<p><strong>No deposit, and no payment now.</strong> We’ll email an invoice with payment details.</p>") +
-          (p.local_only ? "<p><strong>Pick-up / local only.</strong> Further away? Email " + mailto(EMAIL) + " and we’ll see what we can arrange.</p>" : "") +
-        "</div>";
-
-      if (harvest && p.from_harvest) {
-        harvest.innerHTML = "<h2>Next harvest</h2>" + harvestBlock(shop, p.kind);
-        harvest.hidden = false;
-      }
+        "</form>" + notes;
 
       const form = $("#buy-form"), qty = $("#buy-qty"), status = $(".buy-status", form);
       const paintQty = (n) => {
@@ -666,8 +786,11 @@
       qty.addEventListener("change", () => paintQty(clampQty(qty.value)));
       form.addEventListener("submit", (ev) => {
         ev.preventDefault();
-        const picked = form.elements.option.value;
-        if (!picked) return;
+        // The radio that is ticked, not the group's value: a pack that does
+        // not fit the harvest is disabled, and a lone radio has a value regardless.
+        const ticked = $('input[name="option"]:checked:not(:disabled)', form);
+        if (!ticked) return;
+        const picked = ticked.value;
         const n = clampQty(qty.value);
         const chosen = {};
         p.questions.forEach((q, i) => { chosen[q.label] = form.elements["ask" + i].value; });
@@ -690,14 +813,34 @@
     if (!root || !form) return;
 
     const lines = $("#cart-lines"), totals = $("#cart-totals"), addSel = $("#add-option"),
-          addBtn = $("#add-btn"), notice = $("#cart-notice"),
+          addBtn = $("#add-btn"), notice = $("#cart-notice"), roomNote = $("#cart-room"),
+          closedBox = $("#order-closed"),
           deliveryBox = $("#delivery-fields"), lookup = $("#postcode-lookup"), localNote = $("#local-note"),
           summary = $("#order-summary"), errorBox = $("#order-error"), submit = $("#order-submit");
 
-    let shop = null, index = {}, busy = false, done = false;
+    let shop = null, index = {}, busy = false, done = false, roomErr = false;
 
     const fulfilment = () => form.elements.fulfilment.value || "pickup_butcher";
     const cartNow = () => readCart().filter((it) => index[it.option_id]);
+
+    // More boxes of a kind than any open harvest has left: place_order would
+    // refuse the order, so it is said here first. "" when the order fits.
+    function roomProblem() {
+      const need = {}, called = {};
+      cartNow().forEach((it) => {
+        const p = index[it.option_id].p;
+        if (!p.from_harvest) return;
+        need[p.kind] = (need[p.kind] || 0) + it.qty * boxesOf(index[it.option_id].o);
+        called[p.kind] = p.name.toLowerCase();
+      });
+      const over = Object.keys(need).filter((k) => need[k] > roomLeft(shop, k));
+      if (!over.length) return "";
+      return over.map((k) => {
+        const h = takingOrders(shop, k), left = h && leftOf(h);
+        return "There isn’t enough " + called[k] + " left on this harvest for your order" +
+          (left ? " (" + left.short + ")" : "") + ".";
+      }).join(" ") + " Please take some out to go on.";
+    }
 
     // "12kg Beef Pack" already says its size; "1/2 Lamb Pack" does not.
     function lineSub(p, o) {
@@ -743,6 +886,13 @@
           " with payment details; the balance is invoiced once your order is packed."
         : "No payment now. We’ll email an invoice with payment details.";
 
+      const why = roomProblem();
+      if (roomNote) {
+        roomNote.textContent = why;
+        roomNote.hidden = !why;
+      }
+      // Said again by the button if they pressed it; gone once the order fits.
+      if (roomErr && !why) { roomErr = false; clearError(); }
       paintLocalNote();
     }
 
@@ -894,6 +1044,8 @@
 
       const cart = cartNow();
       if (!cart.length) { say("Your order is empty — choose a pack first."); addSel.focus(); return; }
+      const tooMuch = roomProblem();
+      if (tooMuch) { roomErr = true; showError(tooMuch); return; }
       if (!form.checkValidity()) { form.reportValidity(); return; }
 
       const val = (n) => (form.elements[n].value || "").trim();
@@ -1003,25 +1155,59 @@
       shop = d;
       index = optionIndex(d);
 
-      // Something put in the order last week may since have been withdrawn.
+      // Something put in the order last week may since have been withdrawn,
+      // or its harvest may have filled or closed: a pack with no harvest to
+      // go on cannot be ordered, so it comes out, and that is said.
       const kept = readCart();
       const live = kept.filter((it) => index[it.option_id]);
-      if (live.length !== kept.length) {
-        writeCart(live);
-        say("Something in your order is no longer available and has been taken out.");
+      const open = live.filter((it) => canOrder(d, index[it.option_id].p));
+      if (open.length !== kept.length) {
+        const names = [];
+        live.forEach((it) => {
+          const p = index[it.option_id].p, n = p.name.toLowerCase();
+          if (!canOrder(d, p) && names.indexOf(n) < 0) names.push(n);
+        });
+        writeCart(open);
+        say([
+          live.length !== kept.length ? "Something in your order is no longer available and has been taken out." : "",
+          names.length ? "We’re not taking " + listOr(names) + " orders right now, so we’ve taken " +
+            (names.length > 1 ? "them" : "it") + " out of your order." : ""
+        ].filter(Boolean).join(" "));
       }
       // And what is left answers the questions its product asks today.
       tidyCart(index);
 
-      addSel.innerHTML = '<option value="">Choose a pack…</option>' + d.products.filter((p) => p.options.length).map((p) =>
-        '<optgroup label="' + esc(p.name) + '">' + p.options.map((o) =>
-          '<option value="' + esc(o.id) + '">' + esc(optionLine(p, o, true)) + "</option>").join("") + "</optgroup>").join("");
+      // What can be added: a kind with no harvest to go on is listed but
+      // cannot be chosen, and neither can a pack too big for what is left.
+      const selling = d.products.filter((p) => p.options.length);
+      addSel.innerHTML = '<option value="">Choose a pack…</option>' + selling.map((p) => {
+        const on = canOrder(d, p);
+        return '<optgroup label="' + esc(p.name + (on ? "" : " — not taking orders right now")) + '">' + p.options.map((o) => {
+          const ok = on && fitsNow(d, p, o);
+          return '<option value="' + esc(o.id) + '"' + (ok ? "" : " disabled") + ">" + esc(optionLine(p, o, true)) +
+            (on && !ok ? " — not enough left on this harvest" : "") + "</option>";
+        }).join("") + "</optgroup>";
+      }).join("");
+
+      // The kinds that cannot be ordered are said above the form, with
+      // somewhere to leave an email address. With nothing at all to order
+      // there is no form.
+      const shut = selling.filter((p) => !canOrder(d, p));
+      const anything = selling.some((p) => canOrder(d, p));
+      if (closedBox && shut.length) {
+        closedBox.innerHTML = closedHtml(shut) +
+          (anything ? "" : '<p class="closed-more"><a href="/#shop">See the packs and prices &rarr;</a></p>');
+        closedBox.hidden = false;
+      }
+      // "Choose your packs…" has nothing under it when there is no form.
+      const lede = $(".page-head .lede", root);
+      if (lede && !anything) lede.hidden = true;
 
       onCartChange = paintCart;
       paintDelivery();
       paintCart();
       if (loading) loading.hidden = true;
-      form.hidden = false;
+      form.hidden = !anything;
     }).catch(() => {
       form.hidden = true;
       if (loading) { loading.className = ""; loading.innerHTML = unavailableHtml(); }

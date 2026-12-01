@@ -1225,9 +1225,14 @@ function viewCustomers(){
 // the other two are kept so that nobody is written to by mistake.
 const MSTATUS = { subscribed: "Subscribed", unsubscribed: "Unsubscribed", bounced: "Bounced" };
 const subName = r => [r.first_name, r.last_name].filter(Boolean).join(" ");
+// What someone asked on the website to be told about, at a time it could
+// not be ordered, and when (migration 96). "Asked on the website" under
+// Show is everyone who has, latest first; Copy then copies the subscribed among them.
+const subAsked = r => r.interest_on ? `${esc((r.interest || []).map(k => k.charAt(0).toUpperCase() + k.slice(1)).join(" and ") || "The next harvest")} <small>· ${fmt(r.interest_on.slice(0, 10))}</small>` : "";
 const mailingShown = () => { const term = S.mq.trim().toLowerCase();
-  return (S.subs || []).filter(r => (S.mstatus === "all" || r.status === S.mstatus) &&
-    (!term || [r.email, r.first_name, r.last_name, r.state, r.status_note].join(" ").toLowerCase().includes(term))); };
+  const rows = (S.subs || []).filter(r => (S.mstatus === "all" || (S.mstatus === "asked" ? !!r.interest_on : r.status === S.mstatus)) &&
+    (!term || [r.email, r.first_name, r.last_name, r.state, r.status_note, ...(r.interest || [])].join(" ").toLowerCase().includes(term)));
+  return S.mstatus === "asked" ? rows.sort((a, b) => (b.interest_on || "").localeCompare(a.interest_on || "")) : rows; };
 async function viewMailing(){
   if(!S.subs){
     $("#out").innerHTML = `<p class="loading">Loading…</p>`;
@@ -1242,10 +1247,14 @@ async function viewMailing(){
   }
   // Newer than the list (83): a page ahead of its database shows the list without it.
   if(!S.camps){ try { await reload("camps"); } catch(e){ console.warn("campaigns", e); S.camps = null; } }
-  const n = k => S.subs.filter(r => r.status === k).length, rows = mailingShown(), yes = rows.filter(r => r.status === "subscribed");
+  // Newer than the list too (96): a page ahead of its database has no "asked" to show.
+  const hasAsk = S.subs.some(r => "interest_on" in r);
+  if(!hasAsk && S.mstatus === "asked") S.mstatus = "subscribed";
+  const n = k => k === "all" ? S.subs.length : S.subs.filter(r => k === "asked" ? r.interest_on : r.status === k).length,
+    rows = mailingShown(), yes = rows.filter(r => r.status === "subscribed");
   $("#out").innerHTML = campaignsHtml() + `<div class="controls noprint">
-      <label>Show<div class="chips">${[...Object.entries(MSTATUS), ["all", "All"]].map(([k, l]) =>
-        `<button class="chip" data-m="${k}" aria-pressed="${S.mstatus === k}">${l} <small>${k === "all" ? S.subs.length : n(k)}</small></button>`).join("")}</div></label>
+      <label>Show<div class="chips">${[...Object.entries(MSTATUS), ["all", "All"], ...(hasAsk ? [["asked", "Asked on the website"]] : [])].map(([k, l]) =>
+        `<button class="chip" data-m="${k}" aria-pressed="${S.mstatus === k}">${l} <small>${n(k)}</small></button>`).join("")}</div></label>
       <label class="grow">Find<input id="mq" type="search" value="${esc(S.mq)}" placeholder="Email, name, state"></label>
       ${CAN_WRITE ? `<button data-act="newsub">+ Add</button><button class="ghost" data-act="importsub">Import…</button>` : ""}
     </div>
@@ -1253,12 +1262,12 @@ async function viewMailing(){
         Unsubscribed and bounced addresses are kept so they are never added back by mistake.</p>
       <button class="ghost" data-act="copysubs" ${yes.length ? "" : "disabled"}>Copy ${yes.length} subscribed email${yes.length === 1 ? "" : "s"}</button>
       <button class="ghost" data-act="csvsubs" ${yes.length ? "" : "disabled"}>Download them (.csv)</button></div>` +
-    (rows.length ? `<table><thead><tr><th>Email</th><th>Name</th><th>State</th><th>Status</th><th>Since</th><th>Note</th><th>Has ordered</th></tr></thead><tbody>` +
+    (rows.length ? `<table><thead><tr><th>Email</th><th>Name</th><th>State</th><th>Status</th><th>Since</th><th>Note</th>${hasAsk ? "<th>Asked on the website</th>" : ""}<th>Has ordered</th></tr></thead><tbody>` +
       rows.map(r => `<tr class="open-row" data-act="sub" data-id="${r.id}"><td>${esc(r.email)}</td><td>${esc(subName(r))}</td><td>${esc(r.state || "")}</td>
         <td><span class="tag ${r.status === "subscribed" ? "confirmed" : r.status === "bounced" ? "warn" : "new"}">${r.status}</span></td>
-        <td class="m">${fmt((r.status_on || "").slice(0, 10))}</td><td><small>${esc(r.status_note || "")}</small></td>
+        <td class="m">${fmt((r.status_on || "").slice(0, 10))}</td><td><small>${esc(r.status_note || "")}</small></td>${hasAsk ? `<td>${subAsked(r)}</td>` : ""}
         <td>${r.customer_id ? `${esc(r.customer_name)}${r.orders ? ` <small>· ${r.orders} order${r.orders === 1 ? "" : "s"}</small>` : ""}` : ""}</td></tr>`).join("") +
-      `</tbody><tfoot><tr><td colspan="7">${rows.length} shown</td></tr></tfoot></table>`
+      `</tbody><tfoot><tr><td colspan="${hasAsk ? 8 : 7}">${rows.length} shown</td></tr></tfoot></table>`
      : `<p class="none">${S.subs.length ? "Nobody here matching that." : "Nobody on the list yet. Import a Mailchimp export to start."}</p>`);
   $("#mq").oninput = e => { S.mq = e.target.value; const pos = e.target.selectionStart; viewMailing(); const el = $("#mq"); el.focus(); el.setSelectionRange(pos, pos); };
 }
@@ -1269,7 +1278,8 @@ function editSubscriber(id){
   const d = dialog(`<form method="dialog"><div class="dhead"><h2>${id ? esc(r.email) : "Add to the mailing list"}</h2></div>
     <div class="dbody"><div class="grid">${formHtml(SUB_SPEC, r)}</div>
       ${id ? `<p class="lede" style="margin-top:10px">${esc(MSTATUS[r.status])} since ${fmtDay((r.status_on || "").slice(0, 10))}${r.source ? " · from " + esc(r.source) : ""}${
-        r.customer_id ? ` · also a customer (${esc(r.customer_name)})` : ""}</p>` : ""}</div>
+        r.customer_id ? ` · also a customer (${esc(r.customer_name)})` : ""}${
+        r.interest_on ? ` · asked on the website to be told about ${esc((r.interest || []).join(" and ") || "the next harvest")}, ${fmtDay(r.interest_on.slice(0, 10))}` : ""}</p>` : ""}</div>
     <div class="dfoot"><div class="left">${id && OWNER ? `<button type="button" class="danger" data-act="del">Delete</button>` : ""}</div>
       <button type="button" class="ghost" data-act="close">Cancel</button>${CAN_WRITE ? `<button type="button" data-act="save">Save</button>` : ""}</div></form>`);
   d.addEventListener("click", safe(async e => {

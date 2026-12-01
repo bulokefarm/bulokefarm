@@ -401,15 +401,47 @@ two functions that hand back exactly what goes on the printed sheets —
 who the box is for, a phone number, where it is going if it is being
 sent, what to cut. No prices, no payments, no emails.
 
-**The shop front is three functions.** Someone with no login can ask
+**The shop front is four functions.** Someone with no login can ask
 what is for sale and when the next harvest is (`shop_front`), whether
-the carrier goes to a postcode (`delivery_lookup`), and place an order
-(`place_order`) — and nothing else; anon reads no table. A web order is
-a request: status `new`, nothing paid, priced from the product and not
-from what the browser sent. `place_order` never changes a customer it
-already knows — anyone can type anyone's email — so what was typed is
-kept on the order and **Sales** shows the two side by side. Five orders
-an hour from one email, forty in all, then it asks people to write.
+the carrier goes to a postcode (`delivery_lookup`), place an order
+(`place_order`), and leave an email address to be told when a harvest
+opens (`register_interest`) — and nothing else; anon reads no table. A
+web order is a request: status `new`, nothing paid, priced from the
+product and not from what the browser sent. `place_order` never changes
+a customer it already knows — anyone can type anyone's email — so what
+was typed is kept on the order and **Sales** shows the two side by side.
+Five orders an hour from one email, forty in all, then it asks people to
+write.
+
+**A website order needs a harvest to go on.** A pack cut from a harvest
+can be ordered only while a harvest of its kind is *open*, is still one
+the website shows (its pick-up day, or its harvest day, no more than a
+week gone), and has room for the boxes the order needs (migration 96).
+`place_order()` refuses anything else, in words the page shows as they
+come, and the website does not offer what would be refused (`canOrder`
+in `site/site.js`: change one, change the other). The packs and prices
+stay on the page; where the button was, it asks for an email address.
+A size too big for what is left cannot be chosen, and a pack whose
+harvest has filled since it was put in an order is taken out and said
+so. Beef and lamb in one order need a harvest each; the order still goes
+on neither and is left for a person to place. Pies are not cut from a
+harvest and are ordered as they always were: to stop those, untick *On
+sale* on the product in **Sales → Products**. Orders typed in **Sales** are not
+asked: a person may put an order wherever they like.
+
+**"Tell me when" is the mailing list.** The address someone leaves on
+the website goes on the list (`subscriber`, source *Website*) with the
+kinds they were looking at and when (`interest`, `interest_on`), because
+"tell me when there is meat to order" is what the list is for, and the
+farm tells them the way it tells everyone: an email to the list when a
+harvest opens. Someone already subscribed gains the interest and is
+otherwise untouched; someone who had left, or bounced, is subscribed
+again, because the later change wins and asking to be emailed is a later
+yes. It answers the same whoever asks, so it cannot be used to find out
+who is on the list; nothing is emailed to anyone; thirty addresses an
+hour and a hundred and fifty a day, then it asks people to write.
+**Sales → Mailing list → Asked on the website** lists them, latest
+first, with what they asked about.
 
 **A pack is what the cut sheet says it is.** The old shop's beef form
 had a free-text box for every cut. In five years they were filled in
@@ -435,10 +467,11 @@ butcher's summary, the website (the landing page leads with the coming
 harvests and what is left of each, and each pack says how many the
 harvest still has room for), and `place_order()`, which puts a website
 order on the first open harvest of its kind with room for it. A full
-harvest behaves as a closed one always has: the website says *Fully
-booked*, the order is still taken, and it waits under **No harvest**
-for a person to place. Until the head or the weight is entered nothing
-is known, nothing is said, and nothing is held back.
+harvest behaves as a closed one: the website says *Fully booked* and,
+since migration 96, does not take the order — it asks for an email
+address instead (see *A website order needs a harvest to go on*). Until
+the head or the weight is entered nothing is known, nothing is said,
+and nothing is held back.
 
 **The page does not write what nobody looked at.** A harvest's
 “Remaining” sheet is not on the form; it is behind a button. A Sales
@@ -645,7 +678,7 @@ customer ── customer_order ─┬─ order_line      what they ordered; actu
                             ├─ order_payment   deposit, balance, refund: paid is their sum
                             └─ invoice ── invoice_line   a copy, numbered, kept as sent
 delivery_zone                                  postcode -> carrier zone and days
-subscriber                                     the mailing list, with everyone who has left it
+subscriber                                     the mailing list, with everyone who has left it, and what each asked on the website to be told about
 mail                                           every email asked for: the words, and whether it went
 campaign                                       an email to the mailing list: its parts as typed, and when it was sent
 past_order                                     orders an earlier shop took, kept to look back on; never summed
@@ -699,7 +732,7 @@ Every table but `heartbeat`, `user_pref` and `farm_user` carries
 | `v_invoice` | An invoice with subtotal, shipping, GST, paid, due, and the BAS split |
 | `v_delivery_postcode` | One row per postcode: the carrier's zone and the days they run |
 | `v_harvest_balance` | What each harvest has to sell, what is sold and what is left, in boxes. Not on `v_harvest`: a later migration cannot add a column to a view an earlier one builds |
-| `v_subscriber` | The mailing list, with whether each address has ever ordered |
+| `v_subscriber` | The mailing list, with whether each address has ever ordered, and what they asked on the website to be told about |
 | `v_mail` | The email log: what went to whom, about which order, invoice or campaign, and what did not go and why |
 | `v_campaign` | An email to the list, with how many copies are queued, sent and not sent |
 | `butcher_delivery()` | Not a view but read like one: a harvest's deliveries, where and when the carrier collects, and its label files. What the manifest is made from, on both pages |
@@ -838,6 +871,7 @@ rebuild, so anything depending on imported records has to be a seed.
 | 93 | The carrier's note on a suburb: `delivery_zone.note` keeps what the schedule says beside it ("2 day lead time"), shown in Sales wherever the zone is and not calculated with. `v_delivery_postcode` gains `note` at the end |
 | 94 | What the carrier charges zone by zone: `delivery_rate` holds a zone's own home price, business price, charge for each carton over and interstate leg, by the carrier's Zone ID. What a zone does not have is the general figure in `farm_business.carrier_*`. Typed by the owner in **Sales → Carrier schedule**, never in the repo |
 | 95 | Which deliveries are interstate, for the butcher's summary: `butcher_delivery()` says of each delivery whether it is on the carrier's National schedule (`interstate`), by the test `expected_delivery_on()` uses. The summary printed the harvest's two start dates as "Local delivery" and "Interstate"; it now lists the days the local and the interstate deliveries are booked for, each order's own day, and shows the harvest's dates, as "from", only where no delivery has a day. |
+| 96 | A website order needs a harvest to go on. `place_order()` replaced whole (as 88): a pack cut from a harvest is refused unless a harvest of its kind is open, still shown on the website, and has room for it; it used to be taken and left under "No harvest". `register_interest()`, callable with no login, is what the website offers instead: an email address onto the mailing list, with `subscriber.interest` (the kinds asked about) and `interest_on`. `v_subscriber` gains both at the end, and 73, which builds that view, steps aside once they are there |
 
 ### Seeds
 
@@ -925,7 +959,8 @@ done
   ```
 
   Guarded so far: `v_animal_current` and `v_animal_feed` (34),
-  `v_feed_load` and `v_animal_current` (35). The nested `$guard$` /
+  `v_feed_load` and `v_animal_current` (35), `v_subscriber` (73, for
+  96). The nested `$guard$` /
   `$v$` quoting is required — plain `$$` collides with the body.
 - **A backfill is a one-time statement with a permanent trigger.** A
   repair `update` at the end of a migration re-fires on every later run,
@@ -1119,6 +1154,9 @@ Supabase → Advisors → Security. Three warnings are expected and stay:
 - Leaked password protection disabled — a Pro-plan toggle.
 - `shop_front()`, `delivery_lookup()` and `place_order()` callable by
   anon — the public website (migration 72).
+- `register_interest()` callable by anon — the website's "tell me when"
+  form (migration 96). It writes one row to the mailing list and reads
+  nothing back.
 - `butcher_harvests()`, `butcher_sheet()` and `butcher_pack()` callable
   by signed-in users — the butcher's only way in (migration 71). Each
   checks the caller's role itself.
@@ -1224,7 +1262,11 @@ behind it. The mail program is given a link, not the one-press form of
 unsubscribe (RFC 8058), which would need a second function. The list
 began as a copy of the Mailchimp audience taken on 15 November 2026;
 anyone who has joined or left there since is not here unless that
-export is imported again. The new website has no sign-up form yet.
+export is imported again. The website's only way onto the list is the
+"tell me when" form, which shows where a pack cannot be ordered; while
+everything can be ordered there is no sign-up form. Nobody is emailed
+when someone asks, the farm included: it is seen in **Sales → Mailing
+list**. An address is taken as typed, with no confirming email.
 
 **Smaller things.** The masthead head count ignores the species scope.
 `n/B/R` (`marking_code`) meaning still unknown. `TOL 20-P1065`'s EID is
