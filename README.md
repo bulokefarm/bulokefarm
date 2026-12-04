@@ -311,13 +311,15 @@ already sent. Numbers are handed out per farm by trigger, starting from
 **One invoice an order, and it asks for what is due at that stage.** An
 order is paid for in steps: a deposit when it is taken, the rest once it
 is packed and weighed, the delivery once the carrier has said what it
-costs. Until its order's status is "complete" an invoice asks for the
-deposit and shows the rest as owing later; after that it asks for
-everything outstanding. A delivery whose invoice has no shipping line
-says delivery is still to be added. `v_invoice` works all of that out
-from the order as it is today (`stage`, `due_now_cents`,
-`due_later_cents`, `delivery_pending`), so marking an order complete
-changes what its invoice asks for with nothing pressed. Its lines are
+costs. Until its order's status is "out for delivery" or "complete" an
+invoice asks for the deposit and shows the rest as owing later; after
+that it asks for everything outstanding (an order that has gone out has
+been weighed, migration 97). A delivery whose invoice has no shipping
+line says delivery is still to be added. `v_invoice` works all of that
+out from the order as it is today (`stage`, `due_now_cents`,
+`due_later_cents`, `delivery_pending`), so marking an order complete, or
+out for delivery, changes what its invoice asks for with nothing
+pressed. Its lines are
 still a copy: when the weights or the delivery fee go on the order,
 **Update invoice** on the order (or **Update from order** on the
 invoice) copies them across again, and the invoice says so while it is
@@ -554,11 +556,17 @@ JPEG only, 25 MB each. This is the only place the app keeps a file
 outside the database, so it is the only thing a database backup does
 not hold.
 
-**The database writes an email; a function sends it.** Three emails go
+**The database writes an email; a function sends it.** Five emails go
 out, all from the mailbox on the letterhead (`farm_business.email`): a
 confirmation to the customer and a notice to the farm when an order
-arrives from the website, and an invoice when someone presses **Email
-invoice…** in Sales. Each is a row in `mail` — who to, the subject, the
+arrives from the website; an invoice when someone presses **Email
+invoice…** in Sales; that an order is out for delivery (**Out for
+delivery…**, on a delivery or for a harvest's deliveries together on
+**Sales → Delivery**); and a receipt for a payment (**Email receipt**,
+beside the payment on its order). The last two are migration 97, and
+like the invoice they are only ever sent by a person pressing a button:
+setting a status or recording a payment sends nothing.
+Each is a row in `mail` — who to, the subject, the
 words — written in SQL from the order or the invoice as it stands
 (migration 76), and that row is the record of what was said. Sending is
 the one thing in this system that is neither a page nor the database:
@@ -573,6 +581,18 @@ may send it again from **Sales → Settings → Email**. The confirmation
 says what the website's thank-you page says (`queue_order_mail()` here,
 `showConfirmation` in `site/site.js`: change one, change the other).
 The invoice goes in the body of the email, not as an attachment.
+"Out for delivery" is an order status as well as an email (between
+packed and complete, and only offered on a delivery): the button sets
+the status and sends the email, and the status can be set by hand
+without one. The email says butchering is complete, the day the
+delivery is expected (the day typed on the order, else the carrier's
+first run; a day already gone is left out), the tracking link if the
+order has one, where it is going and what is in it with the packed
+weights, and nothing about money. A receipt says what was received,
+when and how, then the order's total, every payment taken off it and
+what is left, or "Paid in full"; `mail.payment_id` ties it to its
+payment, so the order shows which payments have had one. A refund gets
+none.
 Website confirmations are a switch the owner turns on
 (`farm_business.email_web_orders`) once the test email has arrived. A
 second farm with a different address on its letterhead is refused in
@@ -872,6 +892,7 @@ rebuild, so anything depending on imported records has to be a seed.
 | 94 | What the carrier charges zone by zone: `delivery_rate` holds a zone's own home price, business price, charge for each carton over and interstate leg, by the carrier's Zone ID. What a zone does not have is the general figure in `farm_business.carrier_*`. Typed by the owner in **Sales → Carrier schedule**, never in the repo |
 | 95 | Which deliveries are interstate, for the butcher's summary: `butcher_delivery()` says of each delivery whether it is on the carrier's National schedule (`interstate`), by the test `expected_delivery_on()` uses. The summary printed the harvest's two start dates as "Local delivery" and "Interstate"; it now lists the days the local and the interstate deliveries are booked for, each order's own day, and shows the harvest's dates, as "from", only where no delivery has a day. |
 | 96 | A website order needs a harvest to go on. `place_order()` replaced whole (as 88): a pack cut from a harvest is refused unless a harvest of its kind is open, still shown on the website, and has room for it; it used to be taken and left under "No harvest". `register_interest()`, callable with no login, is what the website offers instead: an email address onto the mailing list, with `subscriber.interest` (the kinds asked about) and `interest_on`. `v_subscriber` gains both at the end, and 73, which builds that view, steps aside once they are there |
+| 97 | Out for delivery, and a receipt. `customer_order.status` gains `out_for_delivery`, between packed and complete; `v_invoice` replaced whole (same columns) so an invoice asks for everything owing once its order is out for delivery or complete. `mail_out_for_delivery()` writes the email that says butchering is complete and the order is on its way; `mail_receipt()` writes a receipt for one recorded payment, with the order's total, its payments and what is left. `mail.kind` gains `delivery` and `receipt`, and `mail.payment_id` says which payment a receipt was for. Both are asked for in Sales by a person; nothing is sent by a status or a payment alone |
 
 ### Seeds
 
@@ -1243,7 +1264,11 @@ automatically. The one-line accept is in the migration's comments.
 
 **Selling, the parts not built.** Email carries no attachment: an
 invoice goes in the body, and a PDF is still Print → Save as PDF.
-Nothing is emailed when an order is packed, delivered or paid. The
+Nothing is emailed by itself when an order's status changes or a
+payment is recorded: out for delivery and the receipt (migration 97)
+are buttons. Nothing is emailed when an order is packed or has been
+delivered, and a pick-up is not emailed that it is ready (**Copy
+message** on the order writes the words to send by hand). The
 queue is sent when a page wakes the sender (the website after an
 order, Sales when someone presses Send or opens the page); there is no
 timer behind it. Deliveries are booked by downloading the manifest and
