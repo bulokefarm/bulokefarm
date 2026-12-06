@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict GEyKprLfHymmiVILh25gQpImzsCZqtJaHjHSSYXnpgOTKTw2gcifUlCstwjja4y
+\restrict mXXbrrodQ0G4EdSKcYSzpacyInMYWFzpr6v1eulAH2RgthKQcqMoAiB6vGUvyjs
 
 -- Dumped from database version 17.6
 -- Dumped by pg_dump version 17.12 (Ubuntu 17.12-1.pgdg26.04+1)
@@ -397,11 +397,22 @@ begin
       select jsonb_agg(to_jsonb(d) order by d.order_no)
         from (select v.order_no, v.ref, v.carrier_ref, v.to_name, v.to_phone, v.customer_email,
                      v.to_street, v.to_suburb, v.to_state, v.to_postcode,
-                     v.ship_type, v.ship_instructions, v.deliver_on,
+                     v.ship_type, v.ship_instructions, v.deliver_on, v.expected_on,
                      v.cartons, v.kg, v.carrier_no, v.tracking_url,
                      (select z.zone from v_delivery_postcode z
                        where z.farm_id = fid and z.postcode = v.to_postcode
-                       order by z.carrier limit 1) as zone
+                       order by z.carrier limit 1) as zone,
+                     -- (95) On the carrier's National schedule, by the test
+                     -- expected_delivery_on() uses: the suburb's own rows where
+                     -- the schedule names it, else the postcode's.
+                     (select bool_or(z.region = 'National')
+                        from delivery_zone z
+                       where z.farm_id = fid
+                         and z.postcode = btrim(coalesce(v.to_postcode, ''))
+                         and (lower(z.suburb) = lower(btrim(coalesce(v.to_suburb, '')))
+                              or not exists (select 1 from delivery_zone s
+                                              where s.farm_id = fid and s.postcode = z.postcode
+                                                and lower(s.suburb) = lower(btrim(coalesce(v.to_suburb, '')))))) as interstate
                 from v_order v
                where v.farm_id = fid and v.harvest_id = h.id
                  and v.fulfilment = 'delivery' and v.status <> 'cancelled') d), '[]'::jsonb),
@@ -540,20 +551,24 @@ begin
                  case when x.own_sheet then 1
                       else round(coalesce(po.sheet_multiple, 1) / x.cartons, 2) end as sheet_multiple,
                  (x.own_sheet and x.cartons > 1)         as split_boxes,
-                 coalesce(nullif(o.ship_name, ''), c.name)         as to_name,
-                 coalesce(nullif(o.ship_phone, ''), c.phone)       as to_phone,
+                 coalesce(nullif(o.ship_name, ''),  case when d.theirs then nullif(c.delivery_name, '')  end, c.name)  as to_name,
+                 coalesce(nullif(o.ship_phone, ''), case when d.theirs then nullif(c.delivery_phone, '') end, c.phone) as to_phone,
                  case when o.fulfilment = 'delivery' then
                    jsonb_build_object(
-                     'street',   case when coalesce(o.ship_street, '') <> '' then o.ship_street   else c.street   end,
-                     'suburb',   case when coalesce(o.ship_street, '') <> '' then o.ship_suburb   else c.suburb   end,
-                     'state',    case when coalesce(o.ship_street, '') <> '' then o.ship_state    else c.state    end,
-                     'postcode', case when coalesce(o.ship_street, '') <> '' then o.ship_postcode else c.postcode end,
+                     'street',   case when coalesce(o.ship_street, '') <> '' then o.ship_street   when d.theirs then c.delivery_street   else c.street   end,
+                     'suburb',   case when coalesce(o.ship_street, '') <> '' then o.ship_suburb   when d.theirs then c.delivery_suburb   else c.suburb   end,
+                     'state',    case when coalesce(o.ship_street, '') <> '' then o.ship_state    when d.theirs then c.delivery_state    else c.state    end,
+                     'postcode', case when coalesce(o.ship_street, '') <> '' then o.ship_postcode when d.theirs then c.delivery_postcode else c.postcode end,
                      'instructions', o.ship_instructions,
                      'deliver_on', o.deliver_on,
                      'carrier_ref', o.carrier_ref)
                  end                                     as ship
             from customer_order o
             join customer c    on c.id = o.customer_id
+            -- (87) the same rule as v_order: nothing typed on a delivery, and the
+            -- customer has a delivery address
+            cross join lateral (select o.fulfilment = 'delivery' and coalesce(o.ship_street, '') = ''
+                                       and coalesce(c.delivery_street, '') <> '' as theirs) d
             join order_line l  on l.order_id = o.id and l.for_butcher
             left join product_option po on po.id = l.product_option_id
             left join product pr        on pr.id = po.product_id
@@ -1340,6 +1355,47 @@ $$;
 
 
 --
+-- Name: expected_delivery_on(uuid, text, text, date, date); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.expected_delivery_on(p_farm uuid, p_postcode text, p_suburb text, p_from date, p_interstate_from date) RETURNS date
+    LANGUAGE sql STABLE
+    SET search_path TO 'public'
+    AS $$
+  with place as (
+    -- The carrier's rows for the place: the suburb's own where the
+    -- schedule names it, else every row of the postcode.
+    select z.mon, z.tue, z.wed, z.thu, z.fri, z.sat, z.region
+      from delivery_zone z
+     where z.farm_id = p_farm
+       and z.postcode = btrim(coalesce(p_postcode, ''))
+       and (lower(z.suburb) = lower(btrim(coalesce(p_suburb, '')))
+            or not exists (select 1 from delivery_zone s
+                            where s.farm_id = p_farm and s.postcode = z.postcode
+                              and lower(s.suburb) = lower(btrim(coalesce(p_suburb, '')))))
+  ), run as (
+    -- Sunday first, as extract(dow) counts; the carrier has no Sunday.
+    select array[false, bool_or(mon), bool_or(tue), bool_or(wed), bool_or(thu), bool_or(fri), bool_or(sat)] as days,
+           case when bool_or(region = 'National') then coalesce(p_interstate_from, p_from) else p_from end as start
+      from place
+    having count(*) > 0
+  )
+  select r.start + n
+    from run r, generate_series(0, 6) as n
+   where r.days[extract(dow from r.start + n)::int + 1]
+   order by n
+   limit 1
+$$;
+
+
+--
+-- Name: FUNCTION expected_delivery_on(p_farm uuid, p_postcode text, p_suburb text, p_from date, p_interstate_from date); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.expected_delivery_on(p_farm uuid, p_postcode text, p_suburb text, p_from date, p_interstate_from date) IS 'The carrier''s first run to a suburb on or after the day deliveries start (the interstate day for a place on the National schedule). Null for a place the schedule does not have (88).';
+
+
+--
 -- Name: farm_id_from_parent(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -1890,12 +1946,28 @@ begin
               nullif(concat_ws('  ', concat_ws(' ', nullif(o.to_suburb, ''), nullif(o.to_state, '')), nullif(o.to_postcode, '')), ''))
           end;
 
-  insert into invoice (order_id, customer_id, due_on, bill_to, ship_to, ship_on, ship_via, tracking)
-  values (o.id, o.customer_id, farm_today() + days, addr, ship,
-          case when o.fulfilment = 'delivery' then o.deliver_on end,
-          case when o.fulfilment = 'delivery' then coalesce(nullif(o.carrier, ''), 'Blackbird') end,
-          o.tracking_url)
-  returning id into iid;
+  -- (89) One invoice an order. If it has one that is not void, that one is
+  -- brought up to date: where it is going and every line are the order's
+  -- again. Its number, its dates, who it is billed to and its note stay.
+  select i.id into iid from invoice i
+   where i.order_id = o.id and not i.void
+   order by i.invoice_no desc limit 1;
+  if iid is not null then
+    update invoice
+       set ship_to  = ship,
+           ship_on  = case when o.fulfilment = 'delivery' then o.deliver_on end,
+           ship_via = case when o.fulfilment = 'delivery' then coalesce(nullif(o.carrier, ''), 'Blackbird') end,
+           tracking = o.tracking_url
+     where id = iid;
+    delete from invoice_line where invoice_id = iid;
+  else
+    insert into invoice (order_id, customer_id, due_on, bill_to, ship_to, ship_on, ship_via, tracking)
+    values (o.id, o.customer_id, farm_today() + days, addr, ship,
+            case when o.fulfilment = 'delivery' then o.deliver_on end,
+            case when o.fulfilment = 'delivery' then coalesce(nullif(o.carrier, ''), 'Blackbird') end,
+            o.tracking_url)
+    returning id into iid;
+  end if;
 
   insert into invoice_line (invoice_id, description, qty, rate_cents, gst_rate, sort)
   select iid, l.description, l.qty, l.unit_cents, l.gst_rate, l.sort * 10
@@ -2071,7 +2143,8 @@ CREATE TABLE public.mail (
     campaign_id uuid,
     subscriber_id uuid,
     unsubscribe_url text,
-    CONSTRAINT mail_kind_check CHECK ((kind = ANY (ARRAY['order'::text, 'order_notice'::text, 'invoice'::text, 'test'::text, 'campaign'::text]))),
+    payment_id uuid,
+    CONSTRAINT mail_kind_check CHECK ((kind = ANY (ARRAY['order'::text, 'order_notice'::text, 'invoice'::text, 'test'::text, 'campaign'::text, 'delivery'::text, 'receipt'::text]))),
     CONSTRAINT mail_status_check CHECK ((status = ANY (ARRAY['queued'::text, 'sending'::text, 'sent'::text, 'failed'::text])))
 );
 
@@ -2088,6 +2161,13 @@ COMMENT ON TABLE public.mail IS 'Every email the system was asked to send, the w
 --
 
 COMMENT ON COLUMN public.mail.unsubscribe_url IS 'For an email to the list: this recipient''s own unsubscribe link, which the sender also gives to the mail program.';
+
+
+--
+-- Name: COLUMN mail.payment_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.mail.payment_id IS 'For a receipt: the payment it acknowledges (97).';
 
 
 --
@@ -2178,6 +2258,7 @@ declare
   hh     text;
   body   text;      -- the email, inside its card
   v_owed text;      -- what is owed and by when, in a line
+  v_notes text;     -- (89) what is still to come: the balance, the delivery
   -- A table, the first cell of a line and its figures, the heading over
   -- each, a small label, a tinted panel: the colours are mail_card()'s.
   tbl    constant text := 'width="100%" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;'
@@ -2215,10 +2296,21 @@ begin
   v_msg := coalesce(nullif(btrim(p_message), ''),
     'Hi ' || split_part(btrim(i.customer_name), ' ', 1) || ',' || E'\n\n'
     || 'Thank you for your order. Your invoice is below'
-    || case when i.due_cents > 0
+    || case when i.stage = 'deposit' and i.due_now_cents > 0
+            then ' — the deposit of ' || money_text(i.due_now_cents) || ' is due'
+                 || coalesce(' by ' || to_char(i.due_on, 'DD/MM/YYYY'), '') || '.'
+            when i.stage = 'deposit' then '.'
+            when i.due_cents > 0
             then ' — ' || money_text(i.due_cents) || ' is due'
                  || coalesce(' by ' || to_char(i.due_on, 'DD/MM/YYYY'), '') || '.'
             else '.' end);
+
+  -- (89) While the order is not marked complete only the deposit is asked
+  -- for, and the rest is said to be coming; a delivery with no shipping
+  -- line yet says that too.
+  v_notes := nullif(concat_ws(E'\n',
+    case when i.stage = 'deposit' then 'The balance is invoiced once your order is packed and weighed.' end,
+    case when i.delivery_pending then 'Delivery will be added once the delivery company confirms the cost.' end), '');
 
   select string_agg(l.description || E'\n    ' || qty_text(l.qty) || ' × ' || amount_text(l.rate_cents)
                       || ' = ' || amount_text(round(l.qty * l.rate_cents))
@@ -2237,7 +2329,7 @@ begin
     from invoice_line l
    where l.invoice_id = i.id and not l.shipping;
 
-  select string_agg(rpad(s.label, 14) || s.val, E'\n' order by s.n),
+  select string_agg(rpad(s.label, 21) || s.val, E'\n' order by s.n),
          string_agg('<tr><td>&nbsp;</td>'
                       || '<td align="right" style="' || sum_l || case when s.strong then sum_s else '' end || '">' || s.label || '</td>'
                       || '<td align="right" style="' || sum_v || case when s.strong then sum_s || ';font-size:18px' else '' end || '">' || s.val || '</td></tr>',
@@ -2248,7 +2340,10 @@ begin
                  (3, 'Shipping',  amount_text(i.shipping_cents), false, i.shipping_cents <> 0),
                  (4, 'Total',     amount_text(i.total_cents),    false, true),
                  (5, 'Paid',      '-' || amount_text(least(i.paid_cents, i.total_cents)), false, i.paid_cents > 0),
-                 (6, 'Total due', 'A' || money_text(i.due_cents), true, true)
+                 (6, 'Total due', 'A' || money_text(i.due_cents), true, i.stage <> 'deposit'),
+                 -- (89) at the deposit stage: what is asked for now, and what is to come
+                 (7, 'Deposit due now',     'A' || money_text(i.due_now_cents),   true,  i.stage = 'deposit' and i.due_now_cents > 0),
+                 (8, 'Balance owing later', 'A' || money_text(i.due_later_cents), i.due_now_cents = 0, i.stage = 'deposit')
          ) as s(n, label, val, strong, shown)
    where s.shown;
 
@@ -2265,6 +2360,7 @@ begin
                                         'Tracking no.: ' || nullif(i.tracking, '')), '') || E'\n\n', '')
     || coalesce(rows_t || E'\n\n', '')
     || sums_t || E'\n\n'
+    || coalesce(v_notes || E'\n\n', '')
     || coalesce('Payment details' || E'\n' || nullif(b.payment_details, '') || E'\n\n', '')
     || coalesce(nullif(i.note, '') || E'\n\n', '')
     || '----------------------------------------' || E'\n'
@@ -2274,7 +2370,10 @@ begin
   -- the message, when it is dated and what order it is for, who it is
   -- to, the lines and the totals, how to pay as a panel, and whose
   -- invoice it is with the street address and the ABN.
-  v_owed := case when i.due_cents > 0
+  v_owed := case when i.stage = 'deposit' and i.due_now_cents > 0
+                 then 'Deposit of A' || money_text(i.due_now_cents) || ' due' || coalesce(' by ' || day_text(i.due_on), '')
+                 when i.stage = 'deposit' then 'Deposit received'
+                 when i.due_cents > 0
                  then 'A' || money_text(i.due_cents) || ' due' || coalesce(' by ' || day_text(i.due_on), '')
                  when i.paid_cents > 0 then 'Paid in full' end;
 
@@ -2305,6 +2404,8 @@ begin
     || '<th align="right" style="' || th || '">Amount</th></tr>'
     || coalesce(rows_h, '') || '</table>'
     || '<table role="presentation" ' || tbl || ';margin:8px 0 0;font-size:15px">' || sums_h || '</table>'
+    || coalesce('<p style="margin:12px 0 0;font-size:14px;line-height:1.5;color:#5b665f;text-align:right">'
+                || replace(html_esc(v_notes), E'\n', '<br>') || '</p>', '')
     || coalesce(box || '<b style="color:#16211b">Payment details</b><br>'
                     || replace(html_esc(nullif(b.payment_details, '')), E'\n', '<br>') || box_end, '')
     || coalesce('<div style="margin:18px 0 0">' || nullif(para_html(nullif(i.note, '')), '') || '</div>', '')
@@ -2316,7 +2417,10 @@ begin
   hh := mail_card(i.farm_id,
                   coalesce(v_owed || '. ', '') || 'Order ' || i.order_ref || '.',
                   'Tax Invoice ' || i.invoice_no,
-                  case when i.due_cents > 0
+                  case when i.stage = 'deposit' and i.due_now_cents > 0
+                       then 'Please pay the deposit of <b>A' || money_text(i.due_now_cents) || '</b>' || coalesce(' by ' || day_text(i.due_on), '')
+                       when i.stage = 'deposit' then 'Deposit received, with thanks.'
+                       when i.due_cents > 0
                        then 'Please pay <b>A' || money_text(i.due_cents) || '</b>' || coalesce(' by ' || day_text(i.due_on), '')
                        when i.paid_cents > 0 then 'Paid in full, with thanks.' end,
                   body);
@@ -2345,6 +2449,146 @@ begin
   end if;
   return queue_order_mail(p_order, true, false, p_to);
 end $$;
+
+
+--
+-- Name: mail_out_for_delivery(uuid, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.mail_out_for_delivery(p_order uuid, p_to text DEFAULT NULL::text) RETURNS uuid
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public'
+    AS $_$
+declare
+  o       v_order%rowtype;
+  f       farm%rowtype;
+  b       farm_business%rowtype;
+  v_who   text;
+  v_first text;
+  v_day   date;      -- when it is expected, if that is still to come
+  v_track text;      -- the tracking link, if it is one
+  v_next  text;      -- what follows the news: the day, or that there is none
+  v_cant  text;      -- what to do if it cannot be received
+  addr    text;
+  it_t    text;      -- the lines, as text
+  it_r    text;      -- and as rows
+  facts_t text;
+  facts_h text;
+  btn     text;
+  t       text;
+  body    text;
+  sans    constant text := '-apple-system,''Segoe UI'',Helvetica,Arial,sans-serif';
+  p0      constant text := '<p style="margin:0 0 14px">';
+  h2      constant text := '<p style="margin:26px 0 10px;font-family:Georgia,''Times New Roman'',serif;'
+                        || 'font-size:20px;line-height:1.3;font-weight:bold;color:#16211b">';
+  tbl     constant text := '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+                        || 'style="width:100%;border-collapse:collapse;font-size:16px;line-height:1.5';
+  box     constant text := '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+                        || 'style="width:100%;border-collapse:collapse;margin:18px 0 0"><tr>'
+                        || '<td style="padding:12px 16px;background:#f3f6f1;border-left:4px solid #1d5c33;'
+                        || 'font-size:15px;line-height:1.5;color:#2b352f">';
+  box_end constant text := '</td></tr></table>';
+begin
+  if current_farm() is null or not can_write() then
+    raise exception 'Only someone who records for this farm can send its email';
+  end if;
+  select * into o from v_order where id = p_order and farm_id = current_farm();
+  if not found then
+    raise exception 'No such order on this farm';
+  end if;
+  if o.fulfilment <> 'delivery' then
+    raise exception 'Order % is a pick-up, not a delivery', o.ref;
+  end if;
+  if o.status = 'cancelled' then
+    raise exception 'Order % is cancelled', o.ref;
+  end if;
+  if coalesce(nullif(btrim(p_to), ''), nullif(o.customer_email, '')) is null then
+    raise exception '% has no email address', o.customer_name;
+  end if;
+  select * into f from farm where id = o.farm_id;
+  select * into b from farm_business where farm_id = o.farm_id;
+
+  -- Greeted as the confirmation greets them (76).
+  v_who   := case when o.source = 'web' then o.to_name else o.customer_name end;
+  v_first := split_part(btrim(v_who), ' ', 1);
+
+  -- The day typed on the order, else the carrier's first run there (88).
+  -- That one does not move with the calendar, so a day gone by is left out.
+  v_day := coalesce(o.deliver_on, o.expected_on);
+  if v_day < farm_today() then
+    v_day := null;
+  end if;
+  v_track := case when btrim(o.tracking_url) ~ '^https://[^\s<>"]+$' then btrim(o.tracking_url) end;
+  v_next  := case when v_day is not null then 'Here is when to expect it and where it is going.'
+                  else 'The carrier delivers on its next run to your area. Here is where it is going.' end;
+  v_cant  := 'If nobody can be there to receive it, or the address is not right, reply to this email'
+          || coalesce(' or call us on ' || nullif(btrim(b.phone), ''), '') || ' as soon as you can.';
+
+  addr := concat_ws(E'\n', o.to_name, nullif(o.to_street, ''),
+            nullif(concat_ws(' ', nullif(o.to_suburb, ''), nullif(o.to_state, ''), nullif(o.to_postcode, '')), ''),
+            'Instructions: ' || nullif(o.ship_instructions, ''));
+
+  select string_agg(l.qty || ' × ' || l.description
+                      || coalesce(' — packed weight ' || qty_text(l.actual_kg) || ' kg', ''),
+                    E'\n' order by l.sort, l.created_at),
+         string_agg('<tr><td style="padding:10px 0;border-top:1px solid #dfe4dc"><b style="color:#16211b">'
+                      || l.qty || ' &times; ' || html_esc(l.description) || '</b>'
+                      || coalesce('<br><span style="font-size:14px;color:#5b665f">Packed weight '
+                                  || qty_text(l.actual_kg) || ' kg</span>', '') || '</td></tr>',
+                    '' order by l.sort, l.created_at)
+    into it_t, it_r
+    from order_line l
+   where l.order_id = o.id;
+
+  select string_agg(x.label || ': ' || x.val, E'\n' order by x.n),
+         string_agg('<tr><td style="padding:9px 12px 9px 0;border-top:1px solid #dfe4dc;color:#5b665f">' || x.label || '</td>'
+                    || '<td align="right" style="padding:9px 0;border-top:1px solid #dfe4dc;'
+                    || 'font-weight:bold;color:#16211b">' || html_esc(x.val) || '</td></tr>', '' order by x.n)
+    into facts_t, facts_h
+    from (values (1, 'Expected',     day_text(v_day)),
+                 (2, 'Carrier',      nullif(btrim(o.carrier), '')),
+                 (3, 'Tracking no.', nullif(btrim(o.carrier_no), '')),
+                 (4, 'Cartons',      nullif(o.cartons, 0)::text),
+                 (5, 'Order',        o.ref)) as x(n, label, val)
+   where x.val is not null;
+
+  t := 'Hi ' || v_first || ',' || E'\n\n'
+    || 'Butchering is complete and your order ' || o.ref || ' is out for delivery. ' || v_next || E'\n\n'
+    || facts_t || E'\n'
+    || coalesce('Track your delivery: ' || v_track || E'\n', '')
+    || E'\n' || 'Delivering to:' || E'\n' || addr || E'\n\n'
+    || coalesce('Your order' || E'\n' || it_t || E'\n\n', '')
+    || v_cant || E'\n\n'
+    || 'Questions? Reply to this email and mention ' || o.ref || '.' || E'\n\n'
+    || mail_sign(o.farm_id, false);
+
+  -- The button is 83's; without a link there is none.
+  btn := '<table role="presentation" align="center" cellpadding="0" cellspacing="0" style="margin:22px auto 4px"><tr>'
+      || '<td align="center" bgcolor="#1d5c33" style="background:#1d5c33;border-radius:4px">'
+      || '<a href="' || html_esc(v_track) || '" style="display:inline-block;padding:13px 30px;font-family:' || sans
+      || ';font-size:16px;font-weight:bold;color:#ffffff;text-decoration:none">Track your delivery</a>'
+      || '</td></tr></table>';
+
+  body := p0 || 'Hi ' || html_esc(v_first) || ',</p>'
+    || p0 || html_esc(v_next) || '</p>'
+    || tbl || ';border-bottom:1px solid #dfe4dc">' || facts_h || '</table>'
+    || coalesce(btn, '')
+    || box || '<b style="color:#16211b">Delivering to</b><br>' || replace(html_esc(addr), E'\n', '<br>') || box_end
+    || coalesce(h2 || 'Your order</p>' || tbl || ';border-bottom:1px solid #dfe4dc">' || it_r || '</table>', '')
+    || '<p style="margin:22px 0 14px">' || html_esc(v_cant) || '</p>'
+    || p0 || 'Questions? Reply to this email and mention <b>' || html_esc(o.ref) || '</b>.</p>';
+
+  return mail_put(o.farm_id, 'delivery', o.id, null,
+                  coalesce(nullif(btrim(p_to), ''), o.customer_email), v_who, null,
+                  'Your ' || f.name || ' order ' || o.ref || ' is out for delivery',
+                  t,
+                  mail_card(o.farm_id,
+                            'Butchering is complete and order ' || o.ref || ' is out for delivery.'
+                              || coalesce(' Expected ' || day_text(v_day) || '.', ''),
+                            'Your order is on its way',
+                            'Butchering is complete and order <b>' || html_esc(o.ref) || '</b> is out for delivery.',
+                            body));
+end $_$;
 
 
 --
@@ -2384,6 +2628,136 @@ begin
           left(btrim(regexp_replace(p_subject, '[\r\n\t]+', ' ', 'g')), 200),
           p_text, p_html)
   returning id into mid;
+  return mid;
+end $_$;
+
+
+--
+-- Name: mail_receipt(uuid, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.mail_receipt(p_payment uuid, p_to text DEFAULT NULL::text) RETURNS uuid
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public'
+    AS $_$
+declare
+  p       order_payment%rowtype;
+  o       v_order%rowtype;
+  f       farm%rowtype;
+  b       farm_business%rowtype;
+  v_first text;
+  v_got   text;      -- A$412.50
+  v_final boolean;   -- weighed, or nothing was a deposit: what is owing is owing now
+  v_left  text;      -- what is left to pay, in a sentence
+  v_msg   text;
+  facts_t text;
+  facts_h text;
+  sums_t  text;
+  sums_h  text;
+  t       text;
+  body    text;
+  mid     uuid;
+  tbl     constant text := 'width="100%" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;'
+                        || 'font-family:-apple-system,''Segoe UI'',Helvetica,Arial,sans-serif;line-height:1.5;color:#2b352f';
+  sum_l   constant text := 'width:1%;white-space:nowrap;padding:4px 0;color:#5b665f';
+  sum_v   constant text := 'width:1%;white-space:nowrap;padding:4px 0 4px 28px';
+  sum_s   constant text := ';padding-top:10px;border-top:2px solid #16211b;font-weight:bold;color:#16211b';
+begin
+  if current_farm() is null or not can_write() then
+    raise exception 'Only someone who records for this farm can send its email';
+  end if;
+  select * into p from order_payment where id = p_payment and farm_id = current_farm();
+  if not found then
+    raise exception 'No such payment on this farm';
+  end if;
+  if p.amount_cents <= 0 then
+    raise exception 'That is a refund. A receipt is for a payment';
+  end if;
+  select * into o from v_order where id = p.order_id;
+  if coalesce(nullif(btrim(p_to), ''), nullif(o.customer_email, '')) is null then
+    raise exception '% has no email address', o.customer_name;
+  end if;
+  select * into f from farm where id = o.farm_id;
+  select * into b from farm_business where farm_id = o.farm_id;
+
+  v_first := split_part(btrim(o.customer_name), ' ', 1);
+  v_got   := 'A' || money_text(p.amount_cents);
+  -- (89, 97) Until an order is out for delivery or complete, only its
+  -- deposit has been asked for and the rest waits on the weights.
+  v_final := o.status in ('out_for_delivery', 'complete') or o.deposit_cents = 0;
+  v_left  := case when o.due_cents <= 0 then 'Paid in full, with thanks.'
+                  when v_final then 'A' || money_text(o.due_cents) || ' is still owing'
+                                    || coalesce(' on invoice ' || nullif(o.invoices, ''), '') || '.'
+                  else 'The balance is invoiced once your order is packed and weighed.' end;
+  v_msg   := 'Hi ' || v_first || ',' || E'\n\n'
+          || 'Thank you — we have received your payment of ' || money_text(p.amount_cents)
+          || ' for order ' || o.ref || '. This is your receipt.';
+
+  select string_agg(x.label || ': ' || x.val, E'\n' order by x.n),
+         string_agg('<tr><td style="padding:9px 12px 9px 0;border-top:1px solid #dfe4dc;color:#5b665f">' || x.label || '</td>'
+                    || '<td align="right" style="padding:9px 0;border-top:1px solid #dfe4dc;white-space:nowrap;'
+                    || 'font-weight:bold;color:#16211b">' || html_esc(x.val) || '</td></tr>', '' order by x.n)
+    into facts_t, facts_h
+    from (values (1, 'Received',  v_got),
+                 (2, 'Date',      to_char(p.paid_on, 'DD/MM/YYYY')),
+                 (3, 'Paid by',   case p.method when 'bank' then 'Bank transfer' when 'card' then 'Card'
+                                                when 'cash' then 'Cash' end),
+                 (4, 'Reference', nullif(btrim(p.reference), '')),
+                 (5, 'Order',     o.ref),
+                 (6, 'Invoice',   nullif(o.invoices, ''))) as x(n, label, val)
+   where x.val is not null;
+
+  -- The order's total, each payment taken off it (a refund put back), and what is left.
+  select string_agg(rpad(s.label, 22) || s.val, E'\n' order by s.n),
+         string_agg('<tr><td>&nbsp;</td>'
+                    || '<td align="right" style="' || sum_l || case when s.strong then sum_s else '' end || '">' || s.label || '</td>'
+                    || '<td align="right" style="' || sum_v || case when s.strong then sum_s || ';font-size:18px' else '' end || '">' || s.val || '</td></tr>',
+                    '' order by s.n)
+    into sums_t, sums_h
+    from (select 0::numeric as n, 'Order total'::text as label, amount_text(o.total_cents) as val, false as strong
+          union all
+          select 0.5, 'Includes GST', amount_text(o.gst_cents), false
+           where o.gst_cents > 0
+          union all
+          select row_number() over (order by y.paid_on, y.created_at),
+                 case when y.amount_cents < 0 then 'Refunded ' else 'Paid ' end || to_char(y.paid_on, 'DD/MM/YYYY'),
+                 case when y.amount_cents < 0 then amount_text(-y.amount_cents) else '-' || amount_text(y.amount_cents) end,
+                 false
+            from order_payment y
+           where y.order_id = o.id
+          union all
+          select 1000000,
+                 case when o.due_cents < 0 then 'In credit' when v_final then 'Balance owing' else 'Balance owing later' end,
+                 'A' || money_text(abs(o.due_cents)), true) s;
+
+  t := v_msg || E'\n\n'
+    || '----------------------------------------' || E'\n'
+    || 'RECEIPT' || E'\n'
+    || facts_t || E'\n\n'
+    || sums_t || E'\n\n'
+    || v_left || E'\n'
+    || '----------------------------------------' || E'\n'
+    || mail_sign(o.farm_id, true);
+
+  body := para_html(v_msg)
+    || '<table role="presentation" ' || tbl || ';margin:8px 0 0;border-bottom:1px solid #dfe4dc;font-size:16px">' || facts_h || '</table>'
+    || '<table role="presentation" ' || tbl || ';margin:18px 0 0;font-size:15px">' || sums_h || '</table>'
+    || '<p style="margin:12px 0 0;font-size:14px;line-height:1.5;color:#5b665f;text-align:right">' || html_esc(v_left) || '</p>'
+    || '<p style="margin:22px 0 14px;font-size:13px;line-height:1.5;color:#5b665f"><b style="color:#16211b">'
+    || coalesce(html_esc(f.name), '') || '</b>'
+    || coalesce(' &nbsp;&middot;&nbsp; ABN ' || html_esc(nullif(btrim(b.abn), '')), '')
+    || coalesce('<br>' || html_esc(nullif(btrim(f.address), '')), '') || '</p>';
+
+  mid := mail_put(o.farm_id, 'receipt', o.id, null,
+                  coalesce(nullif(btrim(p_to), ''), o.customer_email), o.customer_name, null,
+                  'Receipt from ' || f.name || ' — order ' || o.ref,
+                  t,
+                  mail_card(o.farm_id,
+                            'We have received ' || v_got || ' for order ' || o.ref || '. ' || v_left,
+                            'Receipt',
+                            'Payment received: <b>' || v_got || '</b>',
+                            body));
+  update mail set payment_id = p.id where id = mid;
   return mid;
 end $_$;
 
@@ -2654,9 +3028,10 @@ declare
   ono     int;
   n       int;
   n_ok    int;
-  kinds   text[];
   dep     int;
-  need    int;     -- boxes this order would take from a harvest
+  k       record;  -- a kind of pack in the order: what to call it, the boxes of it
+  v_h     uuid;    -- the harvest that kind would go on
+  n_kinds int := 0;
   mailed  boolean := false;
   v_name  text := btrim(coalesce(p ->> 'name', ''));
   v_email text := lower(btrim(coalesce(p ->> 'email', '')));
@@ -2702,10 +3077,8 @@ begin
   end if;
 
   select count(*), count(pr.id),
-         array_agg(distinct pr.kind) filter (where pr.from_harvest),
-         coalesce(sum(w.qty * pr.deposit_cents), 0),
-         coalesce(sum(w.qty * greatest(o.cartons, 1)) filter (where pr.from_harvest), 0)
-    into n, n_ok, kinds, dep, need
+         coalesce(sum(w.qty * pr.deposit_cents), 0)
+    into n, n_ok, dep
     from (select (x ->> 'option_id')::uuid as option_id,
                  least(greatest(coalesce((x ->> 'qty')::int, 1), 1), 20) as qty
             from jsonb_array_elements(p -> 'items') as t(x)) w
@@ -2716,6 +3089,50 @@ begin
   end if;
   if n_ok <> n then
     raise exception 'Something in that order is no longer available. Please refresh the page and try again.';
+  end if;
+
+  -- (96) Each kind of pack cut from a harvest needs a harvest to go on:
+  -- open, still one the website shows, and with room for these boxes
+  -- (77: a harvest whose balance is not known yet has room). Without
+  -- one the order is refused, and nothing is written.
+  -- Two orders in the same instant must not both take the last box.
+  perform pg_advisory_xact_lock(hashtext('harvest_room'), hashtext(fid::text));
+  for k in
+    select pr.kind, lower(min(pr.name)) as called,
+           sum(w.qty * greatest(o.cartons, 1))::int as need
+      from (select (x ->> 'option_id')::uuid as option_id,
+                   least(greatest(coalesce((x ->> 'qty')::int, 1), 1), 20) as qty
+              from jsonb_array_elements(p -> 'items') as t(x)) w
+      join product_option o on o.id = w.option_id
+      join product pr       on pr.id = o.product_id
+     where pr.from_harvest
+     group by pr.kind
+  loop
+    select h.id into v_h
+      from harvest h
+      join v_harvest_balance b on b.id = h.id
+     where h.farm_id = fid and h.kind = k.kind and h.status = 'open'
+       and coalesce(h.pickup_on, h.harvest_on) >= farm_today() - 7
+       and (b.boxes is null or b.boxes_left >= k.need)
+     order by h.harvest_on limit 1;
+    if v_h is null then
+      if exists (select 1
+                   from harvest h
+                   join v_harvest_balance b on b.id = h.id
+                  where h.farm_id = fid and h.kind = k.kind and h.status = 'open'
+                    and coalesce(h.pickup_on, h.harvest_on) >= farm_today() - 7
+                    and b.boxes_left > 0) then
+        raise exception 'There is not enough % left on this harvest for that order. Please refresh the page to see what is still available.', k.called;
+      end if;
+      raise exception 'We are not taking % orders at the moment. Please refresh the page: you can leave your email there and we will tell you when the next harvest opens.', k.called;
+    end if;
+    n_kinds := n_kinds + 1;
+    hid := v_h;
+  end loop;
+  -- One kind of pack: it goes on that harvest. Beef and lamb together
+  -- have a harvest each, and the order is left for a person to place.
+  if n_kinds <> 1 then
+    hid := null;
   end if;
 
   if (select count(*) from customer_order o join customer c on c.id = o.customer_id
@@ -2735,21 +3152,6 @@ begin
     values (fid, v_name, nullif(btrim(coalesce(p ->> 'company', '')), ''), v_email, v_phone,
             v_street, v_suburb, v_state, v_pc, 'web')
     returning id into cid;
-  end if;
-
-  -- One kind of pack: it goes on that kind's open harvest. Beef and
-  -- lamb together, or nothing open: left for a person to place.
-  -- (77) ...with room for it. A harvest whose balance is not known
-  -- yet has room; a full one is passed over, as a closed one is.
-  if array_length(kinds, 1) = 1 then
-    -- Two orders in the same instant must not both take the last box.
-    perform pg_advisory_xact_lock(hashtext('harvest_room'), hashtext(fid::text));
-    select h.id into hid
-      from harvest h
-      join v_harvest_balance b on b.id = h.id
-     where h.farm_id = fid and h.kind = kinds[1] and h.status = 'open'
-       and (b.boxes is null or b.boxes_left >= need)
-     order by h.harvest_on limit 1;
   end if;
 
   insert into customer_order (farm_id, customer_id, harvest_id, source, status, fulfilment,
@@ -2789,6 +3191,8 @@ begin
     'harvest', (select jsonb_build_object('pickup_on', h.pickup_on, 'delivery_on', h.delivery_on,
                                           'interstate_on', h.interstate_on, 'pickup_place', h.pickup_place)
                   from harvest h where h.id = hid),
+    -- (88) the day the carrier's schedule gives a delivery, for the thank-you page
+    'expected_on', (select v.expected_on from v_order v where v.id = oid),
     'emailed', mailed);
 end $_$;
 
@@ -3026,6 +3430,10 @@ begin
   if o.fulfilment = 'delivery' then
     v_when := case
         when o.deliver_on is not null then 'Delivery: ' || day_text(o.deliver_on) || '.'
+        -- (88) the carrier's first run to their address once deliveries start
+        when o.expected_on is not null then
+          'Delivery: expected ' || day_text(o.expected_on)
+          || '. We’ll let you know if the carrier’s schedule changes that.'
         when h.delivery_on is not null or h.interstate_on is not null then
           btrim(coalesce('Delivery: from ' || day_text(h.delivery_on)
                          || ' (the day depends on your area).', '')
@@ -3596,6 +4004,82 @@ begin
            due_on  = excluded.due_on;
   end if;
 end $$;
+
+
+--
+-- Name: register_interest(text, jsonb); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.register_interest(p_farm text, p jsonb) RETURNS jsonb
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public'
+    AS $_$
+declare
+  fid     uuid;
+  s       subscriber;
+  known   boolean;
+  v_email text := lower(btrim(coalesce(p ->> 'email', '')));
+  v_kinds text[];
+  v_all   text[];
+begin
+  select id into fid from farm where slug = p_farm;
+  if fid is null then
+    raise exception 'Unknown shop';
+  end if;
+
+  -- The trap. Looks like success; writes nothing.
+  if coalesce(p ->> 'website', '') <> '' then
+    return jsonb_build_object('ok', true);
+  end if;
+
+  if length(v_email) > 200 or v_email !~ '^[^@\s]+@[^@\s]+\.[^@\s]+$' then
+    raise exception 'That email address does not look right';
+  end if;
+
+  select coalesce(array_agg(distinct k.kind order by k.kind), '{}')
+    into v_kinds
+    from (select lower(btrim(x)) as kind
+            from jsonb_array_elements_text(case when jsonb_typeof(p -> 'kinds') = 'array'
+                                                then p -> 'kinds' else '[]'::jsonb end) as t(x)) k
+   where exists (select 1 from product pr
+                  where pr.farm_id = fid and pr.active and pr.from_harvest and pr.kind = k.kind);
+
+  -- One at a time for a farm: the count below is then exact, and the
+  -- same address sent twice in the same instant is added once.
+  perform pg_advisory_xact_lock(hashtext('register_interest'), hashtext(fid::text));
+
+  if (select count(*) from subscriber
+       where farm_id = fid and interest_on > now() - interval '1 hour') >= 30
+     or (select count(*) from subscriber
+          where farm_id = fid and interest_on > now() - interval '1 day') >= 150 then
+    raise exception 'We could not take that just now. Please email us instead.';
+  end if;
+
+  select * into s from subscriber where farm_id = fid and lower(email) = v_email;
+  known := found;
+
+  if not known then
+    insert into subscriber (farm_id, email, status, status_on, opted_in_on, source,
+                            interest, interest_on, recorded_by)
+    values (fid, v_email, 'subscribed', now(), now(), 'Website', v_kinds, now(), null);
+  else
+    -- Every kind they have asked about, this time and before.
+    select coalesce(array_agg(distinct k order by k), '{}') into v_all
+      from unnest(s.interest || v_kinds) as k;
+    if s.status <> 'subscribed' then
+      update subscriber
+         set status = 'subscribed', status_on = now(), opted_in_on = now(),
+             status_note = 'Asked on the website to be told when we are taking orders',
+             interest = v_all, interest_on = now()
+       where id = s.id;
+    elsif v_all <> s.interest or s.interest_on is null or s.interest_on < now() - interval '1 day' then
+      -- Asking again the same day changes nothing, so it writes nothing.
+      update subscriber set interest = v_all, interest_on = now() where id = s.id;
+    end if;
+  end if;
+
+  return jsonb_build_object('ok', true);
+end $_$;
 
 
 --
@@ -4549,8 +5033,30 @@ CREATE TABLE public.customer (
     source text DEFAULT 'manual'::text NOT NULL,
     recorded_by uuid DEFAULT auth.uid(),
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    delivery_name text,
+    delivery_phone text,
+    delivery_street text,
+    delivery_suburb text,
+    delivery_state text,
+    delivery_postcode text,
+    delivery_type text,
+    CONSTRAINT customer_delivery_type_check CHECK ((delivery_type = ANY (ARRAY['Residential'::text, 'Business'::text]))),
     CONSTRAINT customer_source_check CHECK ((source = ANY (ARRAY['manual'::text, 'web'::text, 'import'::text])))
 );
+
+
+--
+-- Name: COLUMN customer.delivery_street; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.customer.delivery_street IS 'Where this customer''s deliveries go, when not to their own address. With no street there is no delivery address (87).';
+
+
+--
+-- Name: COLUMN customer.delivery_type; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.customer.delivery_type IS 'Whether this customer''s deliveries are to a home or a business, as the carrier prices them. Blank is a home (91).';
 
 
 --
@@ -4590,7 +5096,7 @@ CREATE TABLE public.customer_order (
     CONSTRAINT customer_order_fulfilment_check CHECK ((fulfilment = ANY (ARRAY['pickup_farm'::text, 'pickup_butcher'::text, 'delivery'::text]))),
     CONSTRAINT customer_order_ship_type_check CHECK ((ship_type = ANY (ARRAY['Residential'::text, 'Business'::text]))),
     CONSTRAINT customer_order_source_check CHECK ((source = ANY (ARRAY['manual'::text, 'web'::text, 'import'::text]))),
-    CONSTRAINT customer_order_status_check CHECK ((status = ANY (ARRAY['new'::text, 'confirmed'::text, 'packed'::text, 'complete'::text, 'cancelled'::text])))
+    CONSTRAINT customer_order_status_check CHECK ((status = ANY (ARRAY['new'::text, 'confirmed'::text, 'packed'::text, 'out_for_delivery'::text, 'complete'::text, 'cancelled'::text])))
 );
 
 
@@ -4598,7 +5104,7 @@ CREATE TABLE public.customer_order (
 -- Name: COLUMN customer_order.status; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON COLUMN public.customer_order.status IS 'new: arrived, not yet looked at. confirmed: accepted. packed: weighed and boxed. complete: collected or delivered. Whether it is paid is not a status — see v_order.due_cents.';
+COMMENT ON COLUMN public.customer_order.status IS 'new: arrived, not yet looked at. confirmed: accepted. packed: weighed and boxed. out_for_delivery: with the carrier (97). complete: collected or delivered. An invoice asks for everything owing once its order is out_for_delivery or complete (89, 97). Whether it is paid is not a status — see v_order.due_cents.';
 
 
 --
@@ -4606,6 +5112,33 @@ COMMENT ON COLUMN public.customer_order.status IS 'new: arrived, not yet looked 
 --
 
 COMMENT ON COLUMN public.customer_order.fulfilment IS 'pickup_farm: collected from us. pickup_butcher: collected from the butcher''s shop. delivery: sent by carrier.';
+
+
+--
+-- Name: delivery_rate; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.delivery_rate (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    farm_id uuid DEFAULT public.current_farm() NOT NULL,
+    zone text NOT NULL,
+    home_cents integer,
+    business_cents integer,
+    extra_carton_cents integer,
+    interstate_carton_cents integer,
+    note text,
+    CONSTRAINT delivery_rate_business_cents_check CHECK ((business_cents >= 0)),
+    CONSTRAINT delivery_rate_extra_carton_cents_check CHECK ((extra_carton_cents >= 0)),
+    CONSTRAINT delivery_rate_home_cents_check CHECK ((home_cents >= 0)),
+    CONSTRAINT delivery_rate_interstate_carton_cents_check CHECK ((interstate_carton_cents >= 0))
+);
+
+
+--
+-- Name: TABLE delivery_rate; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.delivery_rate IS 'What the carrier charges for a delivery to one of its zones, ex GST, where that differs from the general figures in farm_business. Typed in Sales, never in the repo (94).';
 
 
 --
@@ -4625,8 +5158,16 @@ CREATE TABLE public.delivery_zone (
     wed boolean DEFAULT false NOT NULL,
     thu boolean DEFAULT false NOT NULL,
     fri boolean DEFAULT false NOT NULL,
-    sat boolean DEFAULT false NOT NULL
+    sat boolean DEFAULT false NOT NULL,
+    note text
 );
+
+
+--
+-- Name: COLUMN delivery_zone.note; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.delivery_zone.note IS 'What the carrier''s schedule says beside this suburb, as written ("2 day lead time"). Shown, not calculated with (93).';
 
 
 --
@@ -4764,6 +5305,25 @@ CREATE TABLE public.farm_business (
     collect_window text,
     collect_note text,
     mail_logo_url text,
+    carrier_pickup_cents integer,
+    carrier_home_cents integer,
+    carrier_home_cartons integer,
+    carrier_business_cents integer,
+    carrier_business_cartons integer,
+    carrier_extra_carton_cents integer,
+    carrier_interstate_carton_cents integer,
+    carrier_fuel_levy_pct numeric(5,2),
+    carrier_rates_note text,
+    carrier_margin_pct numeric(5,2),
+    CONSTRAINT farm_business_carrier_business_cartons_check CHECK ((carrier_business_cartons > 0)),
+    CONSTRAINT farm_business_carrier_business_cents_check CHECK ((carrier_business_cents >= 0)),
+    CONSTRAINT farm_business_carrier_extra_carton_cents_check CHECK ((carrier_extra_carton_cents >= 0)),
+    CONSTRAINT farm_business_carrier_fuel_levy_pct_check CHECK (((carrier_fuel_levy_pct >= (0)::numeric) AND (carrier_fuel_levy_pct <= (100)::numeric))),
+    CONSTRAINT farm_business_carrier_home_cartons_check CHECK ((carrier_home_cartons > 0)),
+    CONSTRAINT farm_business_carrier_home_cents_check CHECK ((carrier_home_cents >= 0)),
+    CONSTRAINT farm_business_carrier_interstate_carton_cents_check CHECK ((carrier_interstate_carton_cents >= 0)),
+    CONSTRAINT farm_business_carrier_margin_pct_check CHECK (((carrier_margin_pct >= (0)::numeric) AND (carrier_margin_pct <= (100)::numeric))),
+    CONSTRAINT farm_business_carrier_pickup_cents_check CHECK ((carrier_pickup_cents >= 0)),
     CONSTRAINT farm_business_collect_postcode_check CHECK ((collect_postcode ~ '^[0-9]{4}$'::text)),
     CONSTRAINT farm_business_collect_window_check CHECK ((collect_window ~ '^[0-9]{2}:[0-9]{2}-[0-9]{2}:[0-9]{2}$'::text))
 );
@@ -4816,6 +5376,34 @@ COMMENT ON COLUMN public.farm_business.collect_note IS 'Instructions for the dri
 --
 
 COMMENT ON COLUMN public.farm_business.mail_logo_url IS 'The logo at the top of an email to the mailing list: an https address. Empty, the farm''s name is written instead.';
+
+
+--
+-- Name: COLUMN farm_business.carrier_pickup_cents; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.farm_business.carrier_pickup_cents IS 'The carrier''s charge to collect a harvest''s cartons from the butcher, ex GST. With the other carrier_* columns, what a delivery is estimated from (91).';
+
+
+--
+-- Name: COLUMN farm_business.carrier_home_cartons; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.farm_business.carrier_home_cartons IS 'How many cartons the home price covers; each one over is carrier_extra_carton_cents. carrier_business_cartons likewise.';
+
+
+--
+-- Name: COLUMN farm_business.carrier_interstate_carton_cents; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.farm_business.carrier_interstate_carton_cents IS 'A carton''s interstate leg, on top of the delivery itself, for a place on the carrier''s National schedule.';
+
+
+--
+-- Name: COLUMN farm_business.carrier_margin_pct; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.farm_business.carrier_margin_pct IS 'The farm''s margin on delivery: a percentage added to what the carrier should charge to make the price of a delivery. Blank is none (92).';
 
 
 --
@@ -5004,7 +5592,9 @@ CREATE TABLE public.harvest (
     boxes_for_sale integer,
     collect_on date,
     collect_row boolean DEFAULT true NOT NULL,
+    delivery_cost_cents integer,
     CONSTRAINT harvest_boxes_for_sale_check CHECK ((boxes_for_sale >= 0)),
+    CONSTRAINT harvest_delivery_cost_cents_check CHECK ((delivery_cost_cents >= 0)),
     CONSTRAINT harvest_head_check CHECK ((head > 0)),
     CONSTRAINT harvest_kind_check CHECK ((kind = ANY (ARRAY['beef'::text, 'lamb'::text]))),
     CONSTRAINT harvest_retail_ratio_check CHECK (((retail_ratio > (0)::numeric) AND (retail_ratio <= (1)::numeric))),
@@ -5017,6 +5607,13 @@ CREATE TABLE public.harvest (
 --
 
 COMMENT ON COLUMN public.harvest.status IS 'planned: dates pencilled, shown on the site as "tbc". open: taking orders. closed: full. done: delivered and paid.';
+
+
+--
+-- Name: COLUMN harvest.kill_fee_cents; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.harvest.kill_fee_cents IS 'What the abattoir charges to kill one animal. A harvest''s kill cost is this for every head (90).';
 
 
 --
@@ -5038,6 +5635,13 @@ COMMENT ON COLUMN public.harvest.collect_on IS 'The day the carrier collects the
 --
 
 COMMENT ON COLUMN public.harvest.collect_row IS 'Whether the collection is the first row of the carrier''s manifest for this harvest.';
+
+
+--
+-- Name: COLUMN harvest.delivery_cost_cents; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.harvest.delivery_cost_cents IS 'What the carrier billed for this harvest''s deliveries, ex GST, once the bill is in. Until then its summary takes the fees charged less the margin (92).';
 
 
 --
@@ -5702,6 +6306,8 @@ CREATE TABLE public.subscriber (
     recorded_by uuid DEFAULT auth.uid(),
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     token uuid DEFAULT gen_random_uuid() NOT NULL,
+    interest text[] DEFAULT '{}'::text[] NOT NULL,
+    interest_on timestamp with time zone,
     CONSTRAINT subscriber_email_ck CHECK ((email ~ '^[^@\s]+@[^@\s]+\.[^@\s]+$'::text)),
     CONSTRAINT subscriber_status_check CHECK ((status = ANY (ARRAY['subscribed'::text, 'unsubscribed'::text, 'bounced'::text])))
 );
@@ -5719,6 +6325,20 @@ COMMENT ON TABLE public.subscriber IS 'The mailing list, with everyone who has l
 --
 
 COMMENT ON COLUMN public.subscriber.token IS 'What this person''s unsubscribe link carries. Random; says nothing about them.';
+
+
+--
+-- Name: COLUMN subscriber.interest; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.subscriber.interest IS 'The kinds (beef, lamb) this person asked on the website to be told about, while they could not be ordered (96).';
+
+
+--
+-- Name: COLUMN subscriber.interest_on; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.subscriber.interest_on IS 'When they last asked. Null for someone who never asked on the website (96).';
 
 
 --
@@ -6299,25 +6919,21 @@ CREATE VIEW public.v_order WITH (security_invoker='on') AS
     o.source,
     o.status,
     o.fulfilment,
-    COALESCE(NULLIF(o.ship_name, ''::text), c.name) AS to_name,
-    COALESCE(NULLIF(o.ship_phone, ''::text), c.phone) AS to_phone,
+    COALESCE(NULLIF(o.ship_name, ''::text),
+        CASE
+            WHEN d.theirs THEN NULLIF(c.delivery_name, ''::text)
+            ELSE NULL::text
+        END, c.name) AS to_name,
+    COALESCE(NULLIF(o.ship_phone, ''::text),
+        CASE
+            WHEN d.theirs THEN NULLIF(c.delivery_phone, ''::text)
+            ELSE NULL::text
+        END, c.phone) AS to_phone,
     COALESCE(NULLIF(o.ship_alt_phone, ''::text), c.alt_phone) AS to_alt_phone,
-        CASE
-            WHEN (COALESCE(o.ship_street, ''::text) <> ''::text) THEN o.ship_street
-            ELSE c.street
-        END AS to_street,
-        CASE
-            WHEN (COALESCE(o.ship_street, ''::text) <> ''::text) THEN o.ship_suburb
-            ELSE c.suburb
-        END AS to_suburb,
-        CASE
-            WHEN (COALESCE(o.ship_street, ''::text) <> ''::text) THEN o.ship_state
-            ELSE c.state
-        END AS to_state,
-        CASE
-            WHEN (COALESCE(o.ship_street, ''::text) <> ''::text) THEN o.ship_postcode
-            ELSE c.postcode
-        END AS to_postcode,
+    a.street AS to_street,
+    a.suburb AS to_suburb,
+    a.state AS to_state,
+    a.postcode AS to_postcode,
     o.ship_name,
     o.ship_phone,
     o.ship_alt_phone,
@@ -6348,9 +6964,35 @@ CREATE VIEW public.v_order WITH (security_invoker='on') AS
     ((((((COALESCE(t.goods_cents, (0)::bigint) + o.delivery_fee_cents))::numeric + COALESCE(t.gst_cents, (0)::numeric)) + round(((o.delivery_fee_cents)::numeric * 0.10))) - (COALESCE(p.paid_cents, (0)::bigint))::numeric))::integer AS due_cents,
     (LEAST(COALESCE(t.deposit_cents, (0)::bigint), COALESCE(t.goods_cents, (0)::bigint)))::integer AS deposit_cents,
     (COALESCE(t.unpacked, (0)::bigint))::integer AS unpacked,
-    i.invoices
-   FROM ((((((public.customer_order o
+    i.invoices,
+        CASE
+            WHEN ((o.fulfilment = 'delivery'::text) AND (o.harvest_id IS NOT NULL)) THEN public.expected_delivery_on(o.farm_id, a.postcode, a.suburb, h.delivery_on, h.interstate_on)
+            ELSE NULL::date
+        END AS expected_on
+   FROM ((((((((public.customer_order o
      JOIN public.customer c ON ((c.id = o.customer_id)))
+     CROSS JOIN LATERAL ( SELECT ((o.fulfilment = 'delivery'::text) AND (COALESCE(o.ship_street, ''::text) = ''::text) AND (COALESCE(c.delivery_street, ''::text) <> ''::text)) AS theirs) d)
+     CROSS JOIN LATERAL ( SELECT
+                CASE
+                    WHEN (COALESCE(o.ship_street, ''::text) <> ''::text) THEN o.ship_street
+                    WHEN d.theirs THEN c.delivery_street
+                    ELSE c.street
+                END AS street,
+                CASE
+                    WHEN (COALESCE(o.ship_street, ''::text) <> ''::text) THEN o.ship_suburb
+                    WHEN d.theirs THEN c.delivery_suburb
+                    ELSE c.suburb
+                END AS suburb,
+                CASE
+                    WHEN (COALESCE(o.ship_street, ''::text) <> ''::text) THEN o.ship_state
+                    WHEN d.theirs THEN c.delivery_state
+                    ELSE c.state
+                END AS state,
+                CASE
+                    WHEN (COALESCE(o.ship_street, ''::text) <> ''::text) THEN o.ship_postcode
+                    WHEN d.theirs THEN c.delivery_postcode
+                    ELSE c.postcode
+                END AS postcode) a)
      LEFT JOIN public.harvest h ON ((h.id = o.harvest_id)))
      LEFT JOIN public.farm_business fb ON ((fb.farm_id = o.farm_id)))
      LEFT JOIN LATERAL ( SELECT string_agg(((l.qty || ' × '::text) || l.description), ', '::text ORDER BY l.sort, l.created_at) AS items,
@@ -6398,7 +7040,14 @@ CREATE VIEW public.v_customer WITH (security_invoker='on') AS
     (COALESCE(s.orders, (0)::bigint))::integer AS orders,
     s.last_order_on,
     (COALESCE(s.total_cents, (0)::bigint))::integer AS total_cents,
-    (COALESCE(s.due_cents, (0)::bigint))::integer AS due_cents
+    (COALESCE(s.due_cents, (0)::bigint))::integer AS due_cents,
+    c.delivery_name,
+    c.delivery_phone,
+    c.delivery_street,
+    c.delivery_suburb,
+    c.delivery_state,
+    c.delivery_postcode,
+    c.delivery_type
    FROM (public.customer c
      LEFT JOIN LATERAL ( SELECT count(*) AS orders,
             max(o.placed_on) AS last_order_on,
@@ -6445,7 +7094,8 @@ CREATE VIEW public.v_delivery_postcode WITH (security_invoker='on') AS
     bool_or(wed) AS wed,
     bool_or(thu) AS thu,
     bool_or(fri) AS fri,
-    bool_or(sat) AS sat
+    bool_or(sat) AS sat,
+    string_agg(DISTINCT note, '; '::text) AS note
    FROM public.delivery_zone
   GROUP BY farm_id, carrier, postcode;
 
@@ -6639,7 +7289,7 @@ CREATE VIEW public.v_harvest WITH (security_invoker='on') AS
     (COALESCE(s.total_cents, (0)::bigint))::integer AS total_cents,
     (COALESCE(s.paid_cents, (0)::bigint))::integer AS paid_cents,
     (COALESCE(s.delivery_fee_cents, (0)::bigint))::integer AS delivery_fee_cents,
-    (((((COALESCE(h.kill_fee_cents, 0))::numeric + round(((COALESCE(h.butcher_rate_cents, 0))::numeric * COALESCE(h.carcass_kg, (0)::numeric)))) + ((COALESCE(h.carton_fee_cents, 0) * COALESCE(s.cartons, (0)::bigint)))::numeric) + (COALESCE(h.other_cost_cents, 0))::numeric))::integer AS cost_cents
+    (((((COALESCE((h.kill_fee_cents * h.head), 0))::numeric + round(((COALESCE(h.butcher_rate_cents, 0))::numeric * COALESCE(h.carcass_kg, (0)::numeric)))) + ((COALESCE(h.carton_fee_cents, 0) * COALESCE(s.cartons, (0)::bigint)))::numeric) + (COALESCE(h.other_cost_cents, 0))::numeric))::integer AS cost_cents
    FROM (public.harvest h
      LEFT JOIN LATERAL ( SELECT count(*) AS orders,
             sum(o.packs) AS packs,
@@ -6720,8 +7370,25 @@ CREATE VIEW public.v_invoice WITH (security_invoker='on') AS
     (COALESCE(t.net_free_cents, (0)::numeric))::integer AS net_free_cents,
     (COALESCE(t.net_taxed_cents, (0)::numeric))::integer AS net_taxed_cents,
     (COALESCE(p.paid_cents, (0)::bigint))::integer AS paid_cents,
-    (GREATEST((((COALESCE(t.subtotal_cents, (0)::numeric) + COALESCE(t.shipping_cents, (0)::numeric)) + COALESCE(t.gst_cents, (0)::numeric)) - (COALESCE(p.paid_cents, (0)::bigint))::numeric), (0)::numeric))::integer AS due_cents
-   FROM (((((public.invoice i
+    (GREATEST((((COALESCE(t.subtotal_cents, (0)::numeric) + COALESCE(t.shipping_cents, (0)::numeric)) + COALESCE(t.gst_cents, (0)::numeric)) - (COALESCE(p.paid_cents, (0)::bigint))::numeric), (0)::numeric))::integer AS due_cents,
+    o.status AS order_status,
+        CASE
+            WHEN x.deposit THEN 'deposit'::text
+            ELSE 'full'::text
+        END AS stage,
+    (LEAST((dp.cents)::numeric, x.total))::integer AS deposit_cents,
+    (
+        CASE
+            WHEN x.deposit THEN GREATEST((LEAST((dp.cents)::numeric, x.total) - (x.paid)::numeric), (0)::numeric)
+            ELSE GREATEST((x.total - (x.paid)::numeric), (0)::numeric)
+        END)::integer AS due_now_cents,
+    (
+        CASE
+            WHEN x.deposit THEN (GREATEST((x.total - (x.paid)::numeric), (0)::numeric) - GREATEST((LEAST((dp.cents)::numeric, x.total) - (x.paid)::numeric), (0)::numeric))
+            ELSE (0)::numeric
+        END)::integer AS due_later_cents,
+    ((o.fulfilment = 'delivery'::text) AND (COALESCE(t.shipping_cents, (0)::numeric) = (0)::numeric)) AS delivery_pending
+   FROM (((((((public.invoice i
      JOIN public.customer c ON ((c.id = i.customer_id)))
      JOIN public.customer_order o ON ((o.id = i.order_id)))
      LEFT JOIN public.farm_business fb ON ((fb.farm_id = i.farm_id)))
@@ -6734,7 +7401,15 @@ CREATE VIEW public.v_invoice WITH (security_invoker='on') AS
           WHERE (l.invoice_id = i.id)) t ON (true))
      LEFT JOIN LATERAL ( SELECT sum(p_1.amount_cents) AS paid_cents
            FROM public.order_payment p_1
-          WHERE (p_1.order_id = i.order_id)) p ON (true));
+          WHERE (p_1.order_id = i.order_id)) p ON (true))
+     LEFT JOIN LATERAL ( SELECT COALESCE(sum((l.qty * COALESCE(pr.deposit_cents, 0))), (0)::bigint) AS cents
+           FROM ((public.order_line l
+             LEFT JOIN public.product_option po ON ((po.id = l.product_option_id)))
+             LEFT JOIN public.product pr ON ((pr.id = po.product_id)))
+          WHERE (l.order_id = i.order_id)) dp ON (true))
+     CROSS JOIN LATERAL ( SELECT ((COALESCE(t.subtotal_cents, (0)::numeric) + COALESCE(t.shipping_cents, (0)::numeric)) + COALESCE(t.gst_cents, (0)::numeric)) AS total,
+            COALESCE(p.paid_cents, (0)::bigint) AS paid,
+            ((o.status <> ALL (ARRAY['out_for_delivery'::text, 'complete'::text])) AND (dp.cents > 0)) AS deposit) x);
 
 
 --
@@ -7365,7 +8040,9 @@ CREATE VIEW public.v_subscriber WITH (security_invoker='on') AS
     s.created_at,
     c.id AS customer_id,
     c.name AS customer_name,
-    COALESCE(c.orders, 0) AS orders
+    COALESCE(c.orders, 0) AS orders,
+    s.interest,
+    s.interest_on
    FROM (public.subscriber s
      LEFT JOIN LATERAL ( SELECT vc.id,
             vc.name,
@@ -7546,6 +8223,14 @@ ALTER TABLE ONLY public.customer_order
 
 ALTER TABLE ONLY public.customer
     ADD CONSTRAINT customer_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: delivery_rate delivery_rate_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.delivery_rate
+    ADD CONSTRAINT delivery_rate_pkey PRIMARY KEY (id);
 
 
 --
@@ -8148,6 +8833,20 @@ CREATE UNIQUE INDEX customer_order_no_uq ON public.customer_order USING btree (f
 
 
 --
+-- Name: delivery_rate_farm_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX delivery_rate_farm_idx ON public.delivery_rate USING btree (farm_id);
+
+
+--
+-- Name: delivery_rate_uq; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX delivery_rate_uq ON public.delivery_rate USING btree (farm_id, lower(zone));
+
+
+--
 -- Name: delivery_zone_farm_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -8390,6 +9089,13 @@ CREATE INDEX mail_invoice_idx ON public.mail USING btree (invoice_id);
 --
 
 CREATE INDEX mail_order_idx ON public.mail USING btree (order_id);
+
+
+--
+-- Name: mail_payment_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX mail_payment_idx ON public.mail USING btree (payment_id) WHERE (payment_id IS NOT NULL);
 
 
 --
@@ -8698,6 +9404,13 @@ CREATE UNIQUE INDEX subscriber_email_uq ON public.subscriber USING btree (farm_i
 --
 
 CREATE INDEX subscriber_farm_idx ON public.subscriber USING btree (farm_id);
+
+
+--
+-- Name: subscriber_interest_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX subscriber_interest_idx ON public.subscriber USING btree (farm_id, interest_on) WHERE (interest_on IS NOT NULL);
 
 
 --
@@ -9025,6 +9738,13 @@ CREATE TRIGGER customer_order_farm BEFORE INSERT OR UPDATE ON public.customer_or
 --
 
 CREATE TRIGGER customer_order_no BEFORE INSERT ON public.customer_order FOR EACH ROW EXECUTE FUNCTION public.next_order_no();
+
+
+--
+-- Name: delivery_rate delivery_rate_changed; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER delivery_rate_changed AFTER DELETE OR UPDATE ON public.delivery_rate FOR EACH ROW EXECUTE FUNCTION public.log_record_change();
 
 
 --
@@ -9721,6 +10441,14 @@ ALTER TABLE ONLY public.customer
 
 
 --
+-- Name: delivery_rate delivery_rate_farm_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.delivery_rate
+    ADD CONSTRAINT delivery_rate_farm_id_fkey FOREIGN KEY (farm_id) REFERENCES public.farm(id);
+
+
+--
 -- Name: delivery_zone delivery_zone_farm_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10118,6 +10846,14 @@ ALTER TABLE ONLY public.mail
 
 ALTER TABLE ONLY public.mail
     ADD CONSTRAINT mail_order_id_fkey FOREIGN KEY (order_id) REFERENCES public.customer_order(id) ON DELETE SET NULL;
+
+
+--
+-- Name: mail mail_payment_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mail
+    ADD CONSTRAINT mail_payment_id_fkey FOREIGN KEY (payment_id) REFERENCES public.order_payment(id) ON DELETE SET NULL;
 
 
 --
@@ -11014,6 +11750,26 @@ CREATE POLICY customer_read ON public.customer FOR SELECT TO authenticated USING
 --
 
 CREATE POLICY customer_update ON public.customer FOR UPDATE TO authenticated USING (((farm_id = ( SELECT public.current_farm() AS current_farm)) AND ( SELECT public.can_write() AS can_write))) WITH CHECK (((farm_id = ( SELECT public.current_farm() AS current_farm)) AND ( SELECT public.can_write() AS can_write)));
+
+
+--
+-- Name: delivery_rate; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.delivery_rate ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: delivery_rate delivery_rate_read; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY delivery_rate_read ON public.delivery_rate FOR SELECT TO authenticated USING (((farm_id = ( SELECT public.current_farm() AS current_farm)) AND public.can_read()));
+
+
+--
+-- Name: delivery_rate delivery_rate_write; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY delivery_rate_write ON public.delivery_rate TO authenticated USING (((farm_id = ( SELECT public.current_farm() AS current_farm)) AND (public.my_role() = 'owner'::public.farm_role_t))) WITH CHECK (((farm_id = ( SELECT public.current_farm() AS current_farm)) AND (public.my_role() = 'owner'::public.farm_role_t)));
 
 
 --
@@ -12272,5 +13028,5 @@ CREATE POLICY weight_event_update ON public.weight_event FOR UPDATE TO authentic
 -- PostgreSQL database dump complete
 --
 
-\unrestrict GEyKprLfHymmiVILh25gQpImzsCZqtJaHjHSSYXnpgOTKTw2gcifUlCstwjja4y
+\unrestrict mXXbrrodQ0G4EdSKcYSzpacyInMYWFzpr6v1eulAH2RgthKQcqMoAiB6vGUvyjs
 
