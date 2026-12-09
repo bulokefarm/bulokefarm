@@ -9,9 +9,10 @@
  *      and prices are always read fresh from the shop, and the server
  *      ignores any price a browser sends anyway. Customers choose from what
  *      is offered; there is deliberately no free-text request anywhere.
- *   3. Talks to the shop: four functions, and nothing else on the network.
+ *   3. Talks to the shop: five functions, and nothing else on the network.
  *        shop_front         what is for sale and when the next harvest is
  *        delivery_lookup    whether the carrier goes to a postcode, and when
+ *        delivery_quote     what delivering this order there costs
  *        place_order        writes the order, returns its reference
  *        register_interest  takes an email address for a pack that cannot
  *                           be ordered today, onto the mailing list
@@ -158,6 +159,8 @@
         if (!d || !Array.isArray(d.products)) throw new Error(UNREACHABLE);
         d.harvests = Array.isArray(d.harvests) ? d.harvests : [];
         d.farm = d.farm || {};
+        // The farm's delivery prices (deliveryRates below). An older shop sends none.
+        d.delivery = d.delivery && typeof d.delivery === "object" ? d.delivery : null;
         d.products.forEach((p) => {
           p.options = Array.isArray(p.options) ? p.options : [];
           // What the product asks the customer: [{label, choices}], first choice standard.
@@ -596,6 +599,7 @@
   function initHome() {
     const tiles = $("#shop-products"), dates = $("#shop-harvests");
     loadShop().then((shop) => {
+      paintDeliveryRates(shop);
       const selling = shop.products.filter((p) => p.options.length);
       const cut = selling.filter((p) => p.from_harvest);
       if (tiles) tiles.innerHTML = selling.length ? selling.map((p) => tileHtml(shop, p)).join("") : unavailableHtml();
@@ -806,6 +810,40 @@
     });
   }
 
+  /* ---------------------------------------------------------- delivery prices */
+
+  // The farm's price list for delivery, GST included, as shop_front has it:
+  // a first box and each box after it, for the areas it calls metro (the
+  // carrier's zones, by name) and for anywhere else the carrier goes.
+  //   "Delivery in Melbourne Metro is $35 for one box, $40 for two and $5 for
+  //    each box after that; anywhere else we deliver, it is $40 a box."
+  // "" for a shop with no list. The price of one order is the shop's to
+  // work out (delivery_quote): this is only the list.
+  const MAY_CHANGE = "Delivery prices are subject to change: your invoice confirms the fee.";
+  function deliveryRates(shop) {
+    const d = shop && shop.delivery;
+    if (!d) return "";
+    const num = (v) => (v == null || isNaN(Number(v)) ? null : Number(v));
+    const tier = (first, extra) => {
+      if (first == null) return "";
+      if (extra == null || extra === first) return money(first) + " a box";
+      if (extra === 0) return money(first) + " however many boxes";
+      return money(first) + " for one box, " + money(first + extra) + " for two and " + money(extra) + " for each box after that";
+    };
+    const zones = (Array.isArray(d.metro_zones) ? d.metro_zones : []).map(String).filter(Boolean);
+    const metro = zones.length ? tier(num(d.metro_cents), num(d.metro_extra_cents)) : "";
+    const other = tier(num(d.else_cents), num(d.else_extra_cents));
+    if (metro && other) return "Delivery in " + listAnd(zones) + " is " + metro + "; anywhere else we deliver, it is " + other + ".";
+    if (metro) return "Delivery in " + listAnd(zones) + " is " + metro + ".";
+    return other ? "Delivery is " + other + "." : "";
+  }
+  // Wherever a page says what delivery costs (data-delivery-rates), say the
+  // list. With no list the words in the HTML stand.
+  function paintDeliveryRates(shop) {
+    const said = deliveryRates(shop);
+    if (said) $$("[data-delivery-rates]").forEach((el) => { el.textContent = said + " " + MAY_CHANGE; });
+  }
+
   /* ---------------------------------------------------------- order page */
 
   function initOrder() {
@@ -822,6 +860,31 @@
 
     const fulfilment = () => form.elements.fulfilment.value || "pickup_butcher";
     const cartNow = () => readCart().filter((it) => index[it.option_id]);
+
+    // What delivering this order costs by the farm's price list (migration 98).
+    // The shop is asked with what the order would send, so the form says what
+    // the order will say. Answers are kept; a slow one for an order that has
+    // since changed is dropped; no answer, or none in time, shows no price.
+    // quote is the price for the order as it stands, or null.
+    const quotes = {};
+    let quote = null, quoteKey = "", quoteTimer = 0;
+    function askQuote() {
+      const cart = cartNow(), pc = form.elements.postcode.value.trim(), suburb = form.elements.suburb.value.trim();
+      const items = cart.map((it) => ({ option_id: it.option_id, qty: it.qty }));
+      const key = shop && shop.delivery && fulfilment() === "delivery" && /^\d{4}$/.test(pc) && cart.length
+        ? JSON.stringify([pc, suburb.toLowerCase(), items]) : "";
+      if (key === quoteKey) return;
+      quoteKey = key;
+      quote = key && quotes[key] || null;
+      paintCart(true);
+      if (!key || key in quotes) return;
+      rpc("delivery_quote", { p_farm: SHOP.farm, p: { postcode: pc, suburb: suburb, items: items } }).then((d) => {
+        quotes[key] = d && d.cents != null ? d : null;
+        if (key === quoteKey) { quote = quotes[key]; paintCart(true); }
+      }, () => { /* no price is shown; the order is priced when it is placed */ });
+    }
+    // Typing a suburb asks once it stops, not at every letter.
+    const quoteSoon = () => { clearTimeout(quoteTimer); quoteTimer = setTimeout(askQuote, 400); };
 
     // More boxes of a kind than any open harvest has left: place_order would
     // refuse the order, so it is said here first. "" when the order fits.
@@ -852,7 +915,8 @@
       return bits.join(" · ");
     }
 
-    function paintCart() {
+    // quoted: called by askQuote itself, which must not be asked again.
+    function paintCart(quoted) {
       const cart = cartNow();
       let total = 0, deposit = 0, est = false;
       lines.innerHTML = cart.length ? cart.map((it) => {
@@ -873,12 +937,20 @@
           "</li>";
       }).join("") : '<li class="cart-empty">Nothing in your order yet — choose a pack below to get started.</li>';
 
+      // A delivery with a price (askQuote) is a line of its own, and in the total.
+      const del = fulfilment() === "delivery" && quote ? Number(quote.cents) : null;
+      const boxes = del != null ? Number(quote.boxes) || 0 : 0;
       totals.innerHTML = cart.length
         ? '<dl class="totals">' +
-            '<div class="grand"><dt>' + (est ? "Estimated total" : "Total") + "</dt><dd>" + (est ? "about " : "") + money(total) + "</dd></div>" +
+            (del != null
+              ? "<div><dt>Your order</dt><dd>" + (est ? "about " : "") + money(total) + "</dd></div>" +
+                "<div><dt>Delivery" + (boxes ? " — " + boxes + (boxes === 1 ? " box" : " boxes") : "") + "</dt><dd>" + money(del) + "</dd></div>"
+              : "") +
+            '<div class="grand"><dt>' + (est ? "Estimated total" : "Total") + "</dt><dd>" + (est ? "about " : "") + money(total + (del || 0)) + "</dd></div>" +
             (deposit > 0 ? "<div><dt>Deposit to secure your order</dt><dd>" + money(deposit) + "</dd></div>" : "") +
           "</dl>" +
-          (est ? '<p class="fine">Pack prices are estimates — the final price is by packed retail weight.</p>' : "")
+          (est ? '<p class="fine">Pack prices are estimates — the final price is by packed retail weight.</p>' : "") +
+          (del != null ? '<p class="fine">Delivery is our standard price, GST included, and is subject to change: your invoice confirms it.</p>' : "")
         : "";
 
       summary.textContent = !cart.length || deposit > 0
@@ -894,6 +966,7 @@
       // Said again by the button if they pressed it; gone once the order fits.
       if (roomErr && !why) { roomErr = false; clearError(); }
       paintLocalNote();
+      if (!quoted) askQuote();     // the boxes may have changed
     }
 
     // Pies don’t go by carrier. Say so the moment the two are combined.
@@ -992,6 +1065,7 @@
       deliveryBox.hidden = !on;
       ["street", "suburb", "state", "postcode"].forEach((n) => { form.elements[n].required = on; });
       paintLocalNote();
+      askQuote();
     }
     $$('input[name="fulfilment"]', form).forEach((r) => r.addEventListener("change", paintDelivery));
 
@@ -1017,6 +1091,7 @@
     form.elements.postcode.addEventListener("input", () => {
       const pc = form.elements.postcode.value.trim();
       const mine = ++asked;
+      askQuote();
       if (!/^\d{4}$/.test(pc)) { lookup.textContent = ""; lookup.className = "lookup"; return; }
       if (pc in zones) { paintLookup(pc, zones[pc]); return; }
       lookup.className = "lookup";
@@ -1028,6 +1103,9 @@
         if (mine === asked) paintLookup(pc, null, true);
       });
     });
+
+    form.elements.suburb.addEventListener("input", quoteSoon);
+    form.elements.suburb.addEventListener("change", askQuote);
 
     function showError(msg) {
       // The message as it came, with our address made tappable if it is in there.
@@ -1099,7 +1177,10 @@
     function whenLine(res, p) {
       const h = res.harvest || null;
       if (p.fulfilment === "delivery") {
-        const fee = " The delivery fee depends on where you are and is confirmed on your invoice.";
+        // (98) The fee the order went in with, where the farm has a price for it.
+        const fee = res.delivery_cents != null
+          ? " Delivery fee: " + money(res.delivery_cents) + " including GST. That is our standard price and is subject to change; your invoice confirms it."
+          : " The delivery fee depends on where you are and is confirmed on your invoice.";
         // The carrier's first run to their address once deliveries start (migration 88),
         // as the email says it. A place off the carrier's schedule has none.
         if (res.expected_on) {
@@ -1154,6 +1235,7 @@
     loadShop().then((d) => {
       shop = d;
       index = optionIndex(d);
+      paintDeliveryRates(d);
 
       // Something put in the order last week may since have been withdrawn,
       // or its harvest may have filled or closed: a pack with no harvest to

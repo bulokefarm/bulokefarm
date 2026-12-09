@@ -315,7 +315,9 @@ costs. Until its order's status is "out for delivery" or "complete" an
 invoice asks for the deposit and shows the rest as owing later; after
 that it asks for everything outstanding (an order that has gone out has
 been weighed, migration 97). A delivery whose invoice has no shipping
-line says delivery is still to be added. `v_invoice` works all of that
+line says delivery is still to be added; one that has, at the deposit
+stage, says its shipping is the farm's standard price and may change
+(migration 98). `v_invoice` works all of that
 out from the order as it is today (`stage`, `due_now_cents`,
 `due_later_cents`, `delivery_pending`), so marking an order complete, or
 out for delivery, changes what its invoice asks for with nothing
@@ -356,6 +358,32 @@ not have gets no expected day and the harvest's "from" dates as before.
 It does not move with the calendar: change the harvest's days, or type
 a day on the order.
 
+**A delivery starts at the farm's own price.** The farm has a price
+list for delivery (`farm_business.delivery_*`, typed in **Sales →
+Settings**, never in the repo): so much for the first box and for each
+box after it, in the carrier's zones the farm calls metro
+(`delivery_metro_zones`, the carrier's Zone IDs) and anywhere else on
+the carrier's schedule. They are what the customer pays, GST included,
+because they are what the website prints; every other figure there is
+ex GST. `delivery_price()` works out one delivery: the place is found as
+`expected_delivery_on()` finds it, it is metro only if every row of the
+schedule it matches is a metro zone, and a place the carrier does not go
+to, or a delivery of no boxes (pies fill none), has no price. It hands
+back the price and the fee for the order, which is ex GST
+(`fee_ex_gst()`: the figure whose 10% comes back to the price, a cent
+under for the few prices no figure reaches). A website order arrives
+with that fee on it (`place_order()`); the order form shows it as the
+address goes in (`delivery_quote()`), in a line of its own and in the
+total. In **Sales** a new delivery starts with it, and its fee keeps to
+the price as boxes are added or the address changes until someone types
+a fee of their own; an order saved with another fee, or with none, is
+left as it is and offered the price, and nothing moves once an order is
+out for delivery or complete. Everywhere the customer sees it — the
+website, the confirmation, an invoice at the deposit stage — it is said
+to be subject to change. A farm with no price list is as it was: the fee
+is nothing until it is typed, and the customer is told it is confirmed
+on the invoice.
+
 **A delivery's fee is estimated from the carrier's card.** The carrier
 quotes the same way for every delivery: a price for a home and one for
 a business, each covering so many cartons with a charge for each one
@@ -372,8 +400,9 @@ the price. The delivery itself, each carton over and the interstate leg
 are a zone's own figures where the carrier has given them
 (`delivery_rate`, typed on the **Carrier schedule** tab) and the general
 ones where it has not; a suburb's zone is its own row of the schedule,
-since a few postcodes straddle two. It is an estimate, and the fee is
-what is typed. Whether a delivery is to a home or
+since a few postcodes straddle two. It is an estimate of what the
+carrier will charge, beside the farm's own price above, and the fee is
+what is on the order. Whether a delivery is to a home or
 a business is the order's `ship_type`; a customer's is
 `customer.delivery_type`, which a new order for them starts with.
 
@@ -403,11 +432,12 @@ two functions that hand back exactly what goes on the printed sheets —
 who the box is for, a phone number, where it is going if it is being
 sent, what to cut. No prices, no payments, no emails.
 
-**The shop front is four functions.** Someone with no login can ask
+**The shop front is five functions.** Someone with no login can ask
 what is for sale and when the next harvest is (`shop_front`), whether
-the carrier goes to a postcode (`delivery_lookup`), place an order
-(`place_order`), and leave an email address to be told when a harvest
-opens (`register_interest`) — and nothing else; anon reads no table. A
+the carrier goes to a postcode (`delivery_lookup`), what delivering an
+order there costs (`delivery_quote`), place an order (`place_order`),
+and leave an email address to be told when a harvest opens
+(`register_interest`) — and nothing else; anon reads no table. A
 web order is a request: status `new`, nothing paid, priced from the
 product and not from what the browser sent. `place_order` never changes
 a customer it already knows — anyone can type anyone's email — so what
@@ -756,6 +786,7 @@ Every table but `heartbeat`, `user_pref` and `farm_user` carries
 | `v_mail` | The email log: what went to whom, about which order, invoice or campaign, and what did not go and why |
 | `v_campaign` | An email to the list, with how many copies are queued, sent and not sent |
 | `butcher_delivery()` | Not a view but read like one: a harvest's deliveries, where and when the carrier collects, and its label files. What the manifest is made from, on both pages |
+| `delivery_price()` | Not a view either: the farm's own price for a delivery of so many boxes to a suburb, GST included, and the fee that goes on the order. What a new delivery starts with, on the website and in Sales |
 
 ### Deliberately not used
 
@@ -893,6 +924,7 @@ rebuild, so anything depending on imported records has to be a seed.
 | 95 | Which deliveries are interstate, for the butcher's summary: `butcher_delivery()` says of each delivery whether it is on the carrier's National schedule (`interstate`), by the test `expected_delivery_on()` uses. The summary printed the harvest's two start dates as "Local delivery" and "Interstate"; it now lists the days the local and the interstate deliveries are booked for, each order's own day, and shows the harvest's dates, as "from", only where no delivery has a day. |
 | 96 | A website order needs a harvest to go on. `place_order()` replaced whole (as 88): a pack cut from a harvest is refused unless a harvest of its kind is open, still shown on the website, and has room for it; it used to be taken and left under "No harvest". `register_interest()`, callable with no login, is what the website offers instead: an email address onto the mailing list, with `subscriber.interest` (the kinds asked about) and `interest_on`. `v_subscriber` gains both at the end, and 73, which builds that view, steps aside once they are there |
 | 97 | Out for delivery, and a receipt. `customer_order.status` gains `out_for_delivery`, between packed and complete; `v_invoice` replaced whole (same columns) so an invoice asks for everything owing once its order is out for delivery or complete. `mail_out_for_delivery()` writes the email that says butchering is complete and the order is on its way; `mail_receipt()` writes a receipt for one recorded payment, with the order's total, its payments and what is left. `mail.kind` gains `delivery` and `receipt`, and `mail.payment_id` says which payment a receipt was for. Both are asked for in Sales by a person; nothing is sent by a status or a payment alone |
+| 98 | What a delivery costs, from the start. `farm_business.delivery_*` is the farm's own price list, GST included: a first box and each box after it, for the carrier's zones the farm calls metro and for anywhere else the carrier goes. `delivery_price()` prices one delivery and hands back the fee for the order (`fee_ex_gst()`); `delivery_quote()` is the same for the website, callable with no login. `shop_front()` says the list (77's, replaced whole); `place_order()` puts the fee on a new delivery and answers with the price (96's); `queue_order_mail()` says the fee and that it may change (88's); `mail_invoice()` says the same of shipping at the deposit stage (89's). A farm with no price list is as it was, and no existing order is touched |
 
 ### Seeds
 
@@ -1178,6 +1210,10 @@ Supabase → Advisors → Security. Three warnings are expected and stay:
 - `register_interest()` callable by anon — the website's "tell me when"
   form (migration 96). It writes one row to the mailing list and reads
   nothing back.
+- `delivery_quote()` callable by anon — the price of a delivery on the
+  website's order form (migration 98). It says a price, whether the
+  place is metro, and the carrier's zone, which `delivery_lookup()`
+  already says.
 - `butcher_harvests()`, `butcher_sheet()` and `butcher_pack()` callable
   by signed-in users — the butcher's only way in (migration 71). Each
   checks the caller's role itself.

@@ -721,7 +721,8 @@ async function editOrder(id, preset){
           delivery_fee_cents: 0, harvest_id: harvestOf(S.harvest) ? S.harvest : null, ...preset };
     lines = [newLine()];
   }
-  ED = { o, lines, pays, invs, receipts, ref: id ? S.orders.find(x => x.id === id)?.ref : null };
+  // follow: whether the delivery fee keeps to our own price (stdHint). A new order's does; a saved one's is found out there.
+  ED = { o, lines, pays, invs, receipts, ref: id ? S.orders.find(x => x.id === id)?.ref : null, follow: id ? undefined : true };
   const d = dialog(`<div class="dhead"><h2>${ED.ref ? "Order " + esc(ED.ref) : "New order"}</h2>
       ${id ? `<button class="ghost small" data-act="msg" title="Copy a pick-up or delivery message for this customer">Copy message</button>` : ""}</div>
     <div class="dbody" id="ob"></div>
@@ -836,6 +837,7 @@ function paintShip(){
     <label>Postcode<input data-o="ship_postcode" value="${esc(o.ship_postcode || "")}" inputmode="numeric"></label>
     <label>Deliver on<input type="date" data-o="deliver_on" value="${esc(o.deliver_on || "")}"></label>
     <label>Delivery fee, ex GST<input data-o="delivery_fee_cents" data-money value="${(o.delivery_fee_cents / 100).toFixed(2)}" inputmode="decimal"></label>
+    <div class="wide" id="stdhint" style="font-size:13px;color:var(--ink2)"></div>
     <div class="wide" id="feehint" style="font-size:13px;color:var(--ink2)"></div>
     <div class="wide" id="zonehint" style="font-size:13px;color:var(--ink2)"></div>
     <label class="wide">Instructions for the driver<input data-o="ship_instructions" value="${esc(o.ship_instructions || "")}" placeholder="Left blank, the manifest says e.g. 12kg (1 Carton)"></label>
@@ -844,6 +846,7 @@ function paintShip(){
     <label class="wide">Tracking link<input data-o="tracking_url" value="${esc(o.tracking_url || "")}"></label></div>`;
   syncShip();
   feeHint();
+  stdHint();
   zoneHint(shipPc(o, c));
 }
 // Which address is chosen, and what each blank field falls back on. Set here
@@ -888,6 +891,58 @@ function feeHint(){
     ((o.delivery_fee_cents || 0) === e.cents ? " That is the fee on this order."
       : CAN_WRITE ? ` <button type="button" class="ghost small" data-act="usefee">Use it as the fee</button>` : "");
 }
+// ── our own price for a delivery ────────────────────────────────
+// The farm's price list (migration 98, Settings): so much for the first box
+// and for each one after it, in the carrier's zones the farm calls metro and
+// anywhere else the carrier goes. GST included, because it is what the
+// website shows. The database works a delivery's price out, here as for a
+// website order (delivery_price), and hands back the fee that goes on the
+// order, which is ex GST. Answers are kept; null where there is no price.
+const STD = new Map();
+const hasPrices = () => S.biz?.delivery_metro_cents != null || S.biz?.delivery_else_cents != null;
+async function standardPrice(pc, suburb, boxes){
+  if(!hasPrices() || !/^\d{4}$/.test(pc || "") || !(boxes > 0)) return null;
+  const key = [pc, (suburb || "").trim().toLowerCase(), boxes].join("|");
+  if(!STD.has(key)) STD.set(key, await q(db.rpc("delivery_price", { p_farm: ME.farm_id, p_postcode: pc, p_suburb: suburb || "", p_boxes: boxes })));
+  return STD.get(key);
+}
+// A delivery starts with that price as its fee, and the fee keeps to it as
+// boxes are added or the address changes, until someone types a fee of their
+// own (ED.follow). An order saved with another fee, or with none, is left as
+// it is and offered the price. Nor does a fee move once the order has gone
+// out or is complete: by then it is what the customer was asked for.
+const FOLLOWS = ["new", "confirmed", "packed"];
+async function stdHint(){
+  if(!ED) return;
+  const ed = ED, o = ed.o, c = S.customers.find(x => x.id === o.customer_id) || {};
+  const el = () => (ED === ed ? ed.d.querySelector("#stdhint") : null);
+  if(!el()) return;
+  if(!hasPrices()){ el().textContent = "No delivery prices of our own are in Settings yet, so a delivery starts with no fee."; return; }
+  const pc = shipPc(o, c), suburb = o.ship_street ? o.ship_suburb : shipFall(c).suburb, boxes = orderSums().cartons;
+  const key = [pc, suburb, boxes].join("|"); ed.stdKey = key;
+  let p = null;
+  try { p = await standardPrice(pc, suburb, boxes); } catch(e){ console.warn("delivery price", e); }
+  const at = el(); if(!at || ed.stdKey !== key || o.fulfilment !== "delivery") return;     // closed, or the order has moved on
+  ed.std = p ? p.fee_cents : null;
+  if(!p){
+    at.textContent = !/^\d{4}$/.test(pc || "") || !boxes ? "Our own price for this delivery shows once it has a postcode and something to send."
+      : `We have no price of our own for this delivery${ZONES.has(pc) && !ZONES.get(pc) ? `: ${pc} is not on the carrier's schedule` : ""}. The fee is what is typed.`;
+    return;
+  }
+  if(ed.follow === undefined) ed.follow = FOLLOWS.includes(o.status) && (o.delivery_fee_cents || 0) === p.fee_cents;
+  if(ed.follow && CAN_WRITE && FOLLOWS.includes(o.status) && (o.delivery_fee_cents || 0) !== p.fee_cents){
+    o.delivery_fee_cents = p.fee_cents;
+    const i = ed.d.querySelector('[data-o="delivery_fee_cents"]'); if(i) i.value = (p.fee_cents / 100).toFixed(2);
+    ed.inStd = true; paintTotals(); ed.inStd = false;
+  }
+  const same = (o.delivery_fee_cents || 0) === p.fee_cents;
+  at.innerHTML = `Our price for this delivery is <b>${money(p.cents)}</b> with GST, ${money(p.fee_cents)} ex GST: ${boxes} box${boxes === 1 ? "" : "es"} to ${esc(p.zone || pc)}, ${p.metro ? "at the metro price" : "outside metro"}. The customer is told it is subject to change.` +
+    (same ? (ed.follow && FOLLOWS.includes(o.status) ? " That is the fee on this order, and it keeps to our price until another is typed." : " That is the fee on this order.")
+          : CAN_WRITE ? ` <button type="button" class="ghost small" data-act="usestd">Use it as the fee</button>` : "");
+}
+// Asked for at every keystroke in the order; answered once the typing stops.
+const stdSoon = () => { if(!ED || ED.inStd) return; clearTimeout(ED.stdT); ED.stdT = setTimeout(stdHint, 300); };
+
 async function zoneHint(pc){
   const el = ED?.d.querySelector("#zonehint"); if(!el) return;
   if(!/^\d{4}$/.test(pc || "")){ el.textContent = "Enter a postcode to see the carrier's zone, its days and the expected delivery day."; return; }
@@ -951,7 +1006,7 @@ function orderSums(){
 }
 function paintTotals(){
   const s = orderSums();
-  if(ED.o.fulfilment === "delivery") feeHint();       // the cartons, the fee and home or business all move it
+  if(ED.o.fulfilment === "delivery"){ feeHint(); stdSoon(); }      // the cartons, the fee, the address and home or business all move them
   ED.d.querySelector("#ototals").innerHTML = `
     <div><span>${kg(s.kg)} kg · ${s.cartons} carton${s.cartons === 1 ? "" : "s"}</span><span></span></div>
     <div><span>Goods</span><span>${money(s.goods)}</span></div>
@@ -989,6 +1044,7 @@ function onOrderInput(e){
   if(t.id === "custq"){ custHits(t.value); return; }
   if(t.dataset.o){
     ED.o[t.dataset.o] = t.dataset.money !== undefined ? cents(t.value) : (t.value === "" ? null : t.value);
+    if(t.dataset.o === "delivery_fee_cents") ED.follow = false;      // typed: it no longer keeps to our price (98)
     const c = S.customers.find(x => x.id === ED.o.customer_id) || {};
     if(["ship_street", "ship_suburb", "ship_state", "ship_postcode"].includes(t.dataset.o)){
       // Typing a street is choosing "another address"; rubbing it out is going back.
@@ -1009,7 +1065,10 @@ function onOrderInput(e){
 }
 async function onOrderChange(e){
   const t = e.target;
-  if(t.dataset.o === "fulfilment"){ paintShip(); paintTotals(); }
+  if(t.dataset.o === "fulfilment"){
+    if(ED.o.fulfilment === "delivery" && !ED.o.delivery_fee_cents) ED.follow = true;      // made a delivery here: it starts with our price (98)
+    paintShip(); paintTotals();
+  }
   if(t.dataset.o === "ship_type") feeHint();
   // The expected day moves with the harvest and with the suburb.
   if((t.dataset.o === "harvest_id" || t.dataset.o === "ship_suburb") && ED.o.fulfilment === "delivery")
@@ -1049,7 +1108,8 @@ async function onOrderClick(e){
   const kindOf = cid => { if(!o.id) o.ship_type = S.customers.find(x => x.id === cid)?.delivery_type || "Residential"; };
   if(a.act === "pickcust"){ o.customer_id = a.id; ED.shipOther = false; kindOf(a.id); paintOrder(); }
   if(a.act === "newcust") editCustomer(null, id => { o.customer_id = id; ED.shipOther = false; kindOf(id); paintOrder(); }, { name: d.querySelector("#custq").value.trim() });
-  if(a.act === "usefee" && ED.feeEst != null){ o.delivery_fee_cents = ED.feeEst; const i = d.querySelector('[data-o="delivery_fee_cents"]'); if(i) i.value = (ED.feeEst / 100).toFixed(2); paintTotals(); }
+  if(a.act === "usefee" && ED.feeEst != null){ o.delivery_fee_cents = ED.feeEst; ED.follow = false; const i = d.querySelector('[data-o="delivery_fee_cents"]'); if(i) i.value = (ED.feeEst / 100).toFixed(2); paintTotals(); }
+  if(a.act === "usestd" && ED.std != null){ o.delivery_fee_cents = ED.std; ED.follow = true; const i = d.querySelector('[data-o="delivery_fee_cents"]'); if(i) i.value = (ED.std / 100).toFixed(2); paintTotals(); await stdHint(); }
   if(a.act === "editcust") editCustomer(o.customer_id, () => paintOrder());
   if(a.act === "usetyped"){
     const v = { name: o.ship_name, phone: o.ship_phone, street: o.ship_street, suburb: o.ship_suburb, state: o.ship_state, postcode: o.ship_postcode };
@@ -1155,6 +1215,7 @@ async function saveOrder(){
   if(o.fulfilment === "delivery" && ED.shipOther && !o.ship_street){
     alert("Type the street of the other address, or choose one of the customer's addresses under “Deliver to”."); return false; }
   if(o.fulfilment !== "delivery") o.delivery_fee_cents = 0;
+  else if(hasPrices()){ clearTimeout(ED.stdT); await stdHint(); }      // a fee that keeps to our price is brought up to it first (98)
   const id = await q(db.rpc("save_order", { p: { ...pick(o, ORDER_F), lines: real.map(l => ({ ...pick(l, LINE_F), answers: answersOf(l) })) } }));
   o.id = id;
   await reload("orders", "harvests", "customers");
@@ -1800,7 +1861,9 @@ function viewInvoice(){
   // asks for the deposit and shows the rest as owing later; after that it asks for everything outstanding.
   const dep = inv.stage === "deposit", now = dep ? inv.due_now_cents : inv.due_cents;
   const more = [dep ? "The balance is invoiced once your order is packed and weighed." : "",
-                inv.delivery_pending ? "Delivery will be added once the delivery company confirms the cost." : ""].filter(Boolean);
+                inv.delivery_pending ? "Delivery will be added once the delivery company confirms the cost." : "",
+                // (98) as mail_invoice() says it: shipping at the deposit stage is our own price, and may yet change
+                dep && inv.shipping_cents > 0 ? "Shipping is our standard delivery price and is subject to change; your final invoice confirms it." : ""].filter(Boolean);
   // An invoice is a copy of its order. When the order has moved on, say so.
   const ord = S.orders.find(o => o.id === inv.order_id), behind = ord && !inv.void && ord.total_cents !== inv.total_cents;
   $("#out").innerHTML = `<div class="controls noprint">
@@ -2289,6 +2352,12 @@ const BIZ_SPEC = [["abn", "ABN"], ["phone", "Phone"], ["email", "Email"], ["webs
   ["h3", "Where the carrier collects from", "head"], ["collect_name", "Name — the butcher's shop"], ["collect_street", "Street address"], ["collect_suburb", "Suburb"],
   ["collect_state", "State"], ["collect_postcode", "Postcode", "text", 'inputmode="numeric" maxlength="4"'], ["collect_window", "Time window", "text", 'placeholder="11:00-18:00"'],
   ["collect_note", "Instructions for the driver", "text", 'placeholder="Left blank: Pick up from, and the name"'],
+  // What a customer pays for a delivery (98): the farm's own price list. GST included, unlike everything below it,
+  // because it is what the website prints. A new delivery starts with it; blank means it starts with no fee.
+  ["h4", "Our delivery prices — what the customer pays, GST included. The website shows them and a new delivery starts with them. Elsewhere is anywhere else the carrier goes", "head"],
+  ["delivery_metro_zones", "Metro is these zones of the carrier's — their names as the Carrier schedule tab has them, with commas between", "area", 1],
+  ["delivery_metro_cents", "Metro: the first box", "money"], ["delivery_metro_extra_cents", "Metro: each box after it", "money", 'placeholder="blank: the first box again"'],
+  ["delivery_else_cents", "Elsewhere: the first box", "money"], ["delivery_else_extra_cents", "Elsewhere: each box after it", "money", 'placeholder="blank: the first box again"'],
   // What a delivery is estimated from (91). Ex GST, as the carrier quotes them; blank means no estimate.
   ["h5", "What the carrier charges — the general figures, ex GST. A zone's own prices are on the Carrier schedule tab", "head"],
   ["carrier_home_cents", "A home delivery", "money"], ["carrier_home_cartons", "…covers this many cartons", "int"],
@@ -2407,6 +2476,7 @@ $("#out").addEventListener("click", safe(async e => {
     if(v.collect_postcode && !/^\d{4}$/.test(v.collect_postcode)){ alert("The collection's postcode is four digits."); return; }
     if(v.collect_window && !/^\d{2}:\d{2}-\d{2}:\d{2}$/.test(v.collect_window)){ alert("The collection's time window is written like 11:00-18:00."); return; }
     await q(db.from("farm_business").upsert({ ...v, farm_id: ME.farm_id }));
+    STD.clear();                                                                  // the delivery prices may be among what changed
     await reload("biz"); viewSettings(); $("#bizmsg").textContent = "Saved.";     // redrawn: the form shows what was kept, tidied
   }
   if(a.act === "xlsx" || a.act === "csv"){
