@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict mXXbrrodQ0G4EdSKcYSzpacyInMYWFzpr6v1eulAH2RgthKQcqMoAiB6vGUvyjs
+\restrict l3bgJGrDUd8HXv1SBytoJb0TdxwiwlAU0d3uAcfouoeBobSxONBFpuKZ7rClflx
 
 -- Dumped from database version 17.6
 -- Dumped by pg_dump version 17.12 (Ubuntu 17.12-1.pgdg26.04+1)
@@ -1355,6 +1355,92 @@ $$;
 
 
 --
+-- Name: delivery_price(uuid, text, text, integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.delivery_price(p_farm uuid, p_postcode text, p_suburb text, p_boxes integer) RETURNS jsonb
+    LANGUAGE sql STABLE
+    SET search_path TO 'public'
+    AS $$
+  with biz as (
+    select b.delivery_metro_cents as metro, coalesce(b.delivery_metro_extra_cents, b.delivery_metro_cents) as metro_extra,
+           b.delivery_else_cents  as other, coalesce(b.delivery_else_extra_cents, b.delivery_else_cents)   as other_extra,
+           array(select lower(btrim(m))
+                   from unnest(string_to_array(coalesce(b.delivery_metro_zones, ''), ',')) as m
+                  where btrim(m) <> '') as metro_zones
+      from farm_business b
+     where b.farm_id = p_farm
+  ), place as (
+    -- The carrier's rows for the place, found as expected_delivery_on()
+    -- finds them (88): the suburb's own where the schedule names it,
+    -- else every row of the postcode.
+    select z.zone
+      from delivery_zone z
+     where z.farm_id = p_farm
+       and z.postcode = btrim(coalesce(p_postcode, ''))
+       and (lower(z.suburb) = lower(btrim(coalesce(p_suburb, '')))
+            or not exists (select 1 from delivery_zone s
+                            where s.farm_id = p_farm and s.postcode = z.postcode
+                              and lower(s.suburb) = lower(btrim(coalesce(p_suburb, '')))))
+  ), spot as (
+    -- Metro only if it is all metro: a postcode half in and half out,
+    -- with a suburb the schedule does not name, is charged as outside.
+    select string_agg(distinct pl.zone, ' / ') as zone,
+           bool_and(lower(btrim(pl.zone)) = any (b.metro_zones)) and b.metro is not null as is_metro,
+           b.metro, b.metro_extra, b.other, b.other_extra
+      from place pl cross join biz b
+     group by b.metro, b.metro_extra, b.other, b.other_extra
+  ), priced as (
+    select s.zone, s.is_metro as metro,
+           case when s.is_metro then s.metro + s.metro_extra * (p_boxes - 1)
+                else s.other + s.other_extra * (p_boxes - 1) end as cents
+      from spot s
+     where p_boxes >= 1
+  )
+  select jsonb_build_object('cents', p.cents, 'fee_cents', fee_ex_gst(p.cents),
+                            'boxes', p_boxes, 'metro', p.metro, 'zone', p.zone)
+    from priced p
+   where p.cents is not null
+$$;
+
+
+--
+-- Name: FUNCTION delivery_price(p_farm uuid, p_postcode text, p_suburb text, p_boxes integer); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.delivery_price(p_farm uuid, p_postcode text, p_suburb text, p_boxes integer) IS 'The farm''s price for a delivery of so many boxes to a suburb: cents (GST included), fee_cents (what goes on the order, ex GST), whether it is metro, and the carrier''s zone. Null where the farm has no price for it: no price list, a place off the carrier''s schedule, no boxes (98).';
+
+
+--
+-- Name: delivery_quote(text, jsonb); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.delivery_quote(p_farm text, p jsonb) RETURNS jsonb
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'public'
+    AS $$
+  select delivery_price(f.id, left(p ->> 'postcode', 10), left(p ->> 'suburb', 100),
+           (select coalesce(sum(w.qty * o.cartons), 0)::int
+              from (select (x ->> 'option_id')::uuid as option_id,
+                           least(greatest(coalesce((x ->> 'qty')::int, 1), 1), 20) as qty
+                      from jsonb_array_elements(case when jsonb_typeof(p -> 'items') = 'array'
+                                                     then p -> 'items' else '[]'::jsonb end) as t(x)
+                     limit 20) w
+              join product_option o on o.id = w.option_id and o.farm_id = f.id and o.active
+              join product pr       on pr.id = o.product_id and pr.active))
+    from farm f
+   where f.slug = p_farm
+$$;
+
+
+--
+-- Name: FUNCTION delivery_quote(p_farm text, p jsonb); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.delivery_quote(p_farm text, p jsonb) IS 'What the farm charges to deliver an order not yet placed: {postcode, suburb, items: [{option_id, qty}]}. Callable with no login; says a price and nothing else (98).';
+
+
+--
 -- Name: expected_delivery_on(uuid, text, text, date, date); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -1433,6 +1519,26 @@ begin
   end if;
   return new;
 end $_$;
+
+
+--
+-- Name: fee_ex_gst(integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fee_ex_gst(p_inc_cents integer) RETURNS integer
+    LANGUAGE sql IMMUTABLE
+    SET search_path TO 'public'
+    AS $$
+  select (case when x.c + round(x.c * 0.10) > p_inc_cents then x.c - 1 else x.c end)::int
+    from (select round(p_inc_cents / 1.1) as c) x
+$$;
+
+
+--
+-- Name: FUNCTION fee_ex_gst(p_inc_cents integer); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.fee_ex_gst(p_inc_cents integer) IS 'The ex GST fee whose 10% brings it back to a GST-inclusive price; a cent under where no figure does (98).';
 
 
 --
@@ -2310,7 +2416,10 @@ begin
   -- line yet says that too.
   v_notes := nullif(concat_ws(E'\n',
     case when i.stage = 'deposit' then 'The balance is invoiced once your order is packed and weighed.' end,
-    case when i.delivery_pending then 'Delivery will be added once the delivery company confirms the cost.' end), '');
+    case when i.delivery_pending then 'Delivery will be added once the delivery company confirms the cost.' end,
+    -- (98) shipping on an invoice at the deposit stage is the farm's price, and may yet change
+    case when i.stage = 'deposit' and i.shipping_cents > 0
+         then 'Shipping is our standard delivery price and is subject to change; your final invoice confirms it.' end), '');
 
   select string_agg(l.description || E'\n    ' || qty_text(l.qty) || ' × ' || amount_text(l.rate_cents)
                       || ' = ' || amount_text(round(l.qty * l.rate_cents))
@@ -3029,6 +3138,8 @@ declare
   n       int;
   n_ok    int;
   dep     int;
+  n_box   int;     -- (98) the boxes the order fills, as v_order counts its cartons
+  v_price jsonb;   -- (98) the farm's price for this delivery, if it has one
   k       record;  -- a kind of pack in the order: what to call it, the boxes of it
   v_h     uuid;    -- the harvest that kind would go on
   n_kinds int := 0;
@@ -3077,8 +3188,9 @@ begin
   end if;
 
   select count(*), count(pr.id),
-         coalesce(sum(w.qty * pr.deposit_cents), 0)
-    into n, n_ok, dep
+         coalesce(sum(w.qty * pr.deposit_cents), 0),
+         coalesce(sum(w.qty * o.cartons), 0)
+    into n, n_ok, dep, n_box
     from (select (x ->> 'option_id')::uuid as option_id,
                  least(greatest(coalesce((x ->> 'qty')::int, 1), 1), 20) as qty
             from jsonb_array_elements(p -> 'items') as t(x)) w
@@ -3154,12 +3266,20 @@ begin
     returning id into cid;
   end if;
 
+  -- (98) A delivery starts with the farm's price for where it is going and
+  -- the boxes it fills, where the farm has one. It is a starting figure:
+  -- Sales can change it, and the customer is told that it may change.
+  if v_ful = 'delivery' then
+    v_price := delivery_price(fid, v_pc, v_suburb, n_box);
+  end if;
+
   insert into customer_order (farm_id, customer_id, harvest_id, source, status, fulfilment,
                               ship_name, ship_phone, ship_street, ship_suburb, ship_state,
-                              ship_postcode, ship_instructions, customer_note)
+                              ship_postcode, ship_instructions, customer_note, delivery_fee_cents)
   values (fid, cid, hid, 'web', 'new', v_ful, v_name, v_phone, v_street, v_suburb, v_state, v_pc,
           nullif(btrim(coalesce(p ->> 'instructions', '')), ''),
-          nullif(btrim(coalesce(p ->> 'note', '')), ''))
+          nullif(btrim(coalesce(p ->> 'note', '')), ''),
+          coalesce((v_price ->> 'fee_cents')::int, 0))
   returning id, order_no into oid, ono;
 
   insert into order_line (order_id, product_option_id, description, qty, size_kg, unit_cents,
@@ -3193,6 +3313,8 @@ begin
                   from harvest h where h.id = hid),
     -- (88) the day the carrier's schedule gives a delivery, for the thank-you page
     'expected_on', (select v.expected_on from v_order v where v.id = oid),
+    -- (98) what the delivery will cost, GST included, if the farm has a price for it
+    'delivery_cents', (v_price ->> 'cents')::int,
     'emailed', mailed);
 end $_$;
 
@@ -3441,7 +3563,12 @@ begin
         else 'We’ll be in touch to confirm your delivery date.' end
       || case when o.delivery_fee_cents = 0
               then ' The delivery fee depends on where you are and is confirmed on your invoice.'
-              else '' end;
+              -- (98) a fee there from the start is the farm's price, and may yet change
+              when o.status in ('new', 'confirmed', 'packed')
+              then ' Delivery fee: ' || money_text(o.delivery_fee_cents + round(o.delivery_fee_cents * 0.10))
+                   || ' including GST. That is our standard price and is subject to change; your invoice confirms it.'
+              else ' Delivery fee: ' || money_text(o.delivery_fee_cents + round(o.delivery_fee_cents * 0.10))
+                   || ' including GST.' end;
     addr := concat_ws(E'\n', o.to_name, nullif(o.to_street, ''),
               nullif(concat_ws(' ', nullif(o.to_suburb, ''), nullif(o.to_state, ''), nullif(o.to_postcode, '')), ''),
               'Instructions: ' || nullif(o.ship_instructions, ''));
@@ -4392,6 +4519,17 @@ CREATE FUNCTION public.shop_front(p_farm text) RETURNS jsonb
     AS $$
   select jsonb_build_object(
     'farm', jsonb_build_object('name', f.name, 'email', b.email, 'phone', b.phone),
+    -- (98) What a delivery costs, GST included, where the farm has a price list.
+    -- An extra box with no price of its own is the first box's price again.
+    'delivery', case when b.delivery_metro_cents is not null or b.delivery_else_cents is not null then
+      jsonb_build_object(
+        'metro_zones', (select coalesce(jsonb_agg(btrim(m)), '[]'::jsonb)
+                          from unnest(string_to_array(coalesce(b.delivery_metro_zones, ''), ',')) as m
+                         where btrim(m) <> ''),
+        'metro_cents', b.delivery_metro_cents,
+        'metro_extra_cents', coalesce(b.delivery_metro_extra_cents, b.delivery_metro_cents),
+        'else_cents', b.delivery_else_cents,
+        'else_extra_cents', coalesce(b.delivery_else_extra_cents, b.delivery_else_cents)) end,
     'products', coalesce((
       select jsonb_agg(jsonb_build_object(
                'slug', p.slug, 'name', p.name, 'kind', p.kind, 'summary', p.summary,
@@ -5315,6 +5453,11 @@ CREATE TABLE public.farm_business (
     carrier_fuel_levy_pct numeric(5,2),
     carrier_rates_note text,
     carrier_margin_pct numeric(5,2),
+    delivery_metro_zones text,
+    delivery_metro_cents integer,
+    delivery_metro_extra_cents integer,
+    delivery_else_cents integer,
+    delivery_else_extra_cents integer,
     CONSTRAINT farm_business_carrier_business_cartons_check CHECK ((carrier_business_cartons > 0)),
     CONSTRAINT farm_business_carrier_business_cents_check CHECK ((carrier_business_cents >= 0)),
     CONSTRAINT farm_business_carrier_extra_carton_cents_check CHECK ((carrier_extra_carton_cents >= 0)),
@@ -5325,7 +5468,11 @@ CREATE TABLE public.farm_business (
     CONSTRAINT farm_business_carrier_margin_pct_check CHECK (((carrier_margin_pct >= (0)::numeric) AND (carrier_margin_pct <= (100)::numeric))),
     CONSTRAINT farm_business_carrier_pickup_cents_check CHECK ((carrier_pickup_cents >= 0)),
     CONSTRAINT farm_business_collect_postcode_check CHECK ((collect_postcode ~ '^[0-9]{4}$'::text)),
-    CONSTRAINT farm_business_collect_window_check CHECK ((collect_window ~ '^[0-9]{2}:[0-9]{2}-[0-9]{2}:[0-9]{2}$'::text))
+    CONSTRAINT farm_business_collect_window_check CHECK ((collect_window ~ '^[0-9]{2}:[0-9]{2}-[0-9]{2}:[0-9]{2}$'::text)),
+    CONSTRAINT farm_business_delivery_else_cents_check CHECK ((delivery_else_cents >= 0)),
+    CONSTRAINT farm_business_delivery_else_extra_cents_check CHECK ((delivery_else_extra_cents >= 0)),
+    CONSTRAINT farm_business_delivery_metro_cents_check CHECK ((delivery_metro_cents >= 0)),
+    CONSTRAINT farm_business_delivery_metro_extra_cents_check CHECK ((delivery_metro_extra_cents >= 0))
 );
 
 
@@ -5404,6 +5551,41 @@ COMMENT ON COLUMN public.farm_business.carrier_interstate_carton_cents IS 'A car
 --
 
 COMMENT ON COLUMN public.farm_business.carrier_margin_pct IS 'The farm''s margin on delivery: a percentage added to what the carrier should charge to make the price of a delivery. Blank is none (92).';
+
+
+--
+-- Name: COLUMN farm_business.delivery_metro_zones; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.farm_business.delivery_metro_zones IS 'The carrier''s zones charged the metro price, by Zone ID as delivery_zone has it, with commas between. Blank: nowhere is metro (98).';
+
+
+--
+-- Name: COLUMN farm_business.delivery_metro_cents; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.farm_business.delivery_metro_cents IS 'What the customer pays for a delivery of one box to a metro zone, GST INCLUDED: the farm''s price list, shown on the website, and what a new delivery starts with. Unlike carrier_*, which are the carrier''s charges ex GST (98).';
+
+
+--
+-- Name: COLUMN farm_business.delivery_metro_extra_cents; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.farm_business.delivery_metro_extra_cents IS 'Each box after the first, to a metro zone, GST included. Blank: the first box''s price again.';
+
+
+--
+-- Name: COLUMN farm_business.delivery_else_cents; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.farm_business.delivery_else_cents IS 'One box to anywhere else on the carrier''s schedule, GST included. Blank: no price, and the fee is typed.';
+
+
+--
+-- Name: COLUMN farm_business.delivery_else_extra_cents; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.farm_business.delivery_else_extra_cents IS 'Each box after the first, anywhere else, GST included. Blank: the first box''s price again.';
 
 
 --
@@ -13028,5 +13210,5 @@ CREATE POLICY weight_event_update ON public.weight_event FOR UPDATE TO authentic
 -- PostgreSQL database dump complete
 --
 
-\unrestrict mXXbrrodQ0G4EdSKcYSzpacyInMYWFzpr6v1eulAH2RgthKQcqMoAiB6vGUvyjs
+\unrestrict l3bgJGrDUd8HXv1SBytoJb0TdxwiwlAU0d3uAcfouoeBobSxONBFpuKZ7rClflx
 
